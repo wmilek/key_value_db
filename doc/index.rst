@@ -1,8 +1,8 @@
-Zephyr Key-Value DB
-===================
+BaltaDB
+=======
 
-A crash-safe, layered key-value storage stack for Zephyr, running on raw flash
-partitions or on a wear-leveled UBI volume.
+BaltaDB is a crash-safe, layered key-value storage stack for Zephyr, running on
+raw flash partitions or on a wear-leveled UBI volume.
 
 At the bottom sits ``blob_db``: a store of blobs addressed by a stable 64-bit
 id, where every visible operation is atomic against power loss. Above it, the

@@ -1,6 +1,6 @@
 # API Reference
 
-This is the API documentation for [key_value_db] — a crash-safe, layered
+This is the API documentation for [BaltaDB] — a crash-safe, layered
 key-value storage stack for Zephyr.
 
 The public headers live under `include/app/lib/` and are grouped by layer:
@@ -17,5 +17,5 @@ The design documents behind these APIs — layer contracts, atomicity model,
 on-flash formats and their rationale — are published next to this reference;
 see `doc/architecture.md` in the repository, or the [design documentation].
 
-[key_value_db]: https://github.com/wmilek/key_value_db
+[BaltaDB]: https://github.com/wmilek/key_value_db
 [design documentation]: https://wmilek.github.io/key_value_db

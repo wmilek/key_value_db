@@ -1,13 +1,18 @@
 # Copyright (c) 2021 Legrand North America, LLC.
 # SPDX-License-Identifier: Apache-2.0
 
-menu "Custom libraries"
+menu "BaltaDB"
 
-rsource "custom/Kconfig"
 rsource "blob_db/Kconfig"
 rsource "rootreg/Kconfig"
 rsource "containers/Kconfig"
 rsource "kvdb/Kconfig"
 rsource "blobfs/Kconfig"
+
+endmenu
+
+menu "Custom libraries"
+
+rsource "custom/Kconfig"
 
 endmenu

@@ -11,8 +11,8 @@
  * @defgroup lib Libraries
  * @{
  *
- * @brief The storage stack (L1 blob_db, L1.5 rootreg, L2 container shapes,
- *        L3 interfaces) and the out-of-tree library example
+ * @brief The BaltaDB storage stack (L1 blob_db, L1.5 rootreg, L2 container
+ *        shapes, L3 interfaces) and the out-of-tree library example
  *
  * @}
  */
