@@ -6,7 +6,7 @@ Status: recommendations — nothing in the stack enforces them
 
 ---
 
-key_value_db gives an application blobs, a root registry, containers and
+BaltaDB gives an application blobs, a root registry, containers and
 access interfaces. It does not prescribe how an application should arrange its
 own data on top of them, and nothing below checks that it does. This page says
 how it should be done. §1 is what every application should follow; §2 is
