@@ -56,6 +56,10 @@ jobs:
           git config --global --add safe.directory '*'
           west init -l baltadb
           west update --narrow -o=--depth=1
+          # The manifest tracks Zephyr main, whose Python requirements can
+          # move ahead of the CI image (pyelftools>=0.32): install the
+          # checked-out tree's own.
+          python3 -m pip install -q -r zephyr/scripts/requirements-base.txt
 
       # blob_db defaults to the UBI backend, so this is what the apps and the
       # suites without an explicit backend run on. tests/lib/blob_db pins both
@@ -96,6 +100,10 @@ jobs:
           git config --global --add safe.directory '*'
           west init -l baltadb
           west update --narrow -o=--depth=1
+          # The manifest tracks Zephyr main, whose Python requirements can
+          # move ahead of the CI image (pyelftools>=0.32): install the
+          # checked-out tree's own.
+          python3 -m pip install -q -r zephyr/scripts/requirements-base.txt
 
       - name: Build app — flash_area backend (ARM)
         run: |
