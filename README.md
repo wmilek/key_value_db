@@ -1,4 +1,4 @@
-# Zephyr Key-Value DB
+# BaltaDB
 
 <a href="https://github.com/wmilek/key_value_db/actions/workflows/build.yml?query=branch%3Amain">
   <img alt="Build" src="https://github.com/wmilek/key_value_db/actions/workflows/build.yml/badge.svg?branch=main">
@@ -13,8 +13,10 @@
   <img alt="API Documentation" src="https://img.shields.io/badge/API-documentation-3D578C?logo=c&logoColor=white">
 </a>
 
-A **crash-safe, layered key-value storage stack for [Zephyr][zephyr]**, running
-on raw flash partitions or on a wear-leveled UBI volume.
+**BaltaDB** is a **crash-safe, layered key-value storage stack for
+[Zephyr][zephyr]**, running on raw flash partitions or on a wear-leveled UBI
+volume. The name covers the whole stack; `blob_db`, `rootreg`, the containers,
+`kvdb` and `blobfs` are its components.
 
 At the bottom sits `blob_db`: a store of blobs addressed by a stable `uint64_t`
 id, where every visible operation is atomic against power loss. On top of it,
@@ -54,7 +56,7 @@ workspace or be added to an existing one.
 `kvdb` above suits a few settings or one flat map. An application with its own
 data model — several collections, a format that changes across firmware
 versions, other applications on the same partition — should not be a set of
-`kvdb` instances. key_value_db does not enforce a model, but recommends:
+`kvdb` instances. BaltaDB does not enforce a model, but recommends:
 
 1. **An access interface** that operates on the data model, the application's
    own L3; the application logic calls it and nothing below. i-nodes, hash keys
@@ -163,7 +165,7 @@ You need a working Zephyr development environment — follow the official
 ### Initialize a workspace
 
 ```shell
-# initialize my-workspace for key_value_db (main branch)
+# initialize my-workspace for BaltaDB (main branch)
 west init -m https://github.com/wmilek/key_value_db --mr main my-workspace
 cd my-workspace
 west update

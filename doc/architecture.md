@@ -1,4 +1,4 @@
-# Architecture — Layered Storage Stack
+# BaltaDB Architecture — Layered Storage Stack
 
 Status: v2 · Top-level document; per-layer detail lives in `doc/layers/`
 

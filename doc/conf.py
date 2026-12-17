@@ -6,9 +6,9 @@
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
-project = 'Zephyr Key-Value DB'
-copyright = '2026, key_value_db contributors'
-author = 'key_value_db contributors'
+project = 'BaltaDB'
+copyright = '2026, BaltaDB contributors'
+author = 'BaltaDB contributors'
 release = '1.0.0'
 
 # -- General configuration ---------------------------------------------------

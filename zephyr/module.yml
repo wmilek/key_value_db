@@ -1,9 +1,10 @@
 # Copyright (c) 2021 Nordic Semiconductor ASA
 # SPDX-License-Identifier: Apache-2.0
 
+name: baltadb
 build:
   # Path to the Kconfig file that will be sourced into Zephyr Kconfig tree under
-  # Zephyr > Modules > key_value_db. Path is relative from root of this
+  # Zephyr > Modules > baltadb. Path is relative from root of this
   # repository.
   kconfig: Kconfig
   # Path to the folder that contains the CMakeLists.txt file to be included by

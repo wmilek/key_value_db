@@ -31,7 +31,7 @@ LOG_MODULE_REGISTER(main, CONFIG_APP_LOG_LEVEL);
 
 int main(void)
 {
-	printk("Zephyr Key-Value DB %s\n", APP_VERSION_STRING);
+	printk("BaltaDB %s\n", APP_VERSION_STRING);
 
 	int rc = blob_db_mount();
 	if (rc < 0) {
