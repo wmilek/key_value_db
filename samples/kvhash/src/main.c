@@ -24,7 +24,7 @@
  * throughput numbers see app_perf_kvdb/.
  *
  * Run it:
- *   west build -b native_sim key_value_db/samples/kvhash && ./build/zephyr/zephyr.exe
+ *   west build -b native_sim baltadb/samples/kvhash && ./build/zephyr/zephyr.exe
  *
  * Keys and values are opaque byte slices (pointer + length) at this layer —
  * kvhash never inspects them. String keys are passed *without* their NUL

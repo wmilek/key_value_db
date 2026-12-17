@@ -17,5 +17,5 @@ The design documents behind these APIs — layer contracts, atomicity model,
 on-flash formats and their rationale — are published next to this reference;
 see `doc/architecture.md` in the repository, or the [design documentation].
 
-[BaltaDB]: https://github.com/wmilek/key_value_db
-[design documentation]: https://wmilek.github.io/key_value_db
+[BaltaDB]: https://github.com/wmilek/baltadb
+[design documentation]: https://wmilek.github.io/baltadb

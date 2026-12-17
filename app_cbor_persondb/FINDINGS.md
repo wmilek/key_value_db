@@ -41,7 +41,7 @@ that would show K2's cliff coming. See K9 and K10.
 | **Closed by `main`** | B1, B5 (partly), B9, B10, B3 (partly), **K6** (`map_ops.next`; a walk costs reads per entry, and it is unsorted), **K9** (declared population, `-EINVAL` instead of a clamp, `map_ops.stat`; an undeclared map is still eight buckets), **K10 (partly)** (`map_ops.count`, by a walk of every record; no per-bucket occupancy) |
 | **Still open** | B2, B4, B6, B7, B8, B11, B12, **B13**, K1–K5, K7, K8, K11, **K12**, **K13**, V1–V4, X1 |
 | **Withdrawn** | R1 — `ROOTREG_MAX_ROOTS`'s default was never the problem; the layout that wanted seventeen entries was (`DESIGN.md` §12.1) |
-| **Newly observed** | N1 — transaction count rose sharply as byte count fell (closed on hardware: ~65 µs per transaction) · B12 — compaction lowers the durable id ceiling ([issue #14](https://github.com/wmilek/key_value_db/issues/14)) · **B13** — the write-block size shapes the on-flash layout but is recorded nowhere; a DK store opened on `native_sim` read as empty and was overwritten |
+| **Newly observed** | N1 — transaction count rose sharply as byte count fell (closed on hardware: ~65 µs per transaction) · B12 — compaction lowers the durable id ceiling ([issue #14](https://github.com/wmilek/baltadb/issues/14)) · **B13** — the write-block size shapes the on-flash layout but is recorded nowhere; a DK store opened on `native_sim` read as empty and was overwritten |
 | **Found by removing a workaround** | **K12** — the largest map the geometry allows cannot be written to · **K13** — the directory blob caps the store at 9 670 persons, half the partition. Both were invisible while the app sharded its person records over sixteen maps; both appeared in the first hour after it stopped (`DESIGN.md` §12.2). |
 
 This is the *probe* output of `app_cbor_persondb` (see `DESIGN.md` §1). Every
@@ -1384,7 +1384,7 @@ answer.
 Direction: honour it, or delete it. Either is fine; documenting it while
 ignoring it is not.
 
-### B12 — Compaction lowers the durable id ceiling (moderate, **`measured`** — filed as [issue #14](https://github.com/wmilek/key_value_db/issues/14))
+### B12 — Compaction lowers the durable id ceiling (moderate, **`measured`** — filed as [issue #14](https://github.com/wmilek/baltadb/issues/14))
 
 Every boot after the first prints:
 

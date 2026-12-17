@@ -76,5 +76,5 @@ monikers, zero-length/binary records, reset and destroy.
 ## Running
 
 ```sh
-west twister -T key_value_db/tests/lib/containers -p native_sim --inline-logs
+west twister -T baltadb/tests/lib/containers -p native_sim --inline-logs
 ```

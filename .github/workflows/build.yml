@@ -48,13 +48,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          path: key_value_db
+          path: baltadb
           persist-credentials: false
 
       - name: Initialize west workspace
         run: |
           git config --global --add safe.directory '*'
-          west init -l key_value_db
+          west init -l baltadb
           west update --narrow -o=--depth=1
 
       # blob_db defaults to the UBI backend, so this is what the apps and the
@@ -63,14 +63,14 @@ jobs:
       # too.
       - name: Twister — apps & tests (native_sim, default = UBI backend)
         run: |
-          west twister -T key_value_db -p native_sim -v --inline-logs
+          west twister -T baltadb -p native_sim -v --inline-logs
 
       # The apps above are only ever built on the default backend. Build one on
       # flash_area so the non-default backend does not rot in application
       # builds — it is still a supported option, just no longer the default.
       - name: Build app on the flash_area backend (native_sim)
         run: |
-          west build -p always -b native_sim -d build/kvdb_flash key_value_db/app -- \
+          west build -p always -b native_sim -d build/kvdb_flash baltadb/app -- \
             -DCONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
 
   cross-build:
@@ -88,28 +88,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          path: key_value_db
+          path: baltadb
           persist-credentials: false
 
       - name: Initialize west workspace
         run: |
           git config --global --add safe.directory '*'
-          west init -l key_value_db
+          west init -l baltadb
           west update --narrow -o=--depth=1
 
       - name: Build app — flash_area backend (ARM)
         run: |
-          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_flash key_value_db/app -- \
+          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_flash baltadb/app -- \
             -DCONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
 
       - name: Build app — UBI backend (ARM)
         run: |
-          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_ubi key_value_db/app -- \
+          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_ubi baltadb/app -- \
             -DCONFIG_BLOB_DB_BACKEND_UBI=y
 
       - name: Build app — kvdb L3 (ARM)
         run: |
-          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_kvdb key_value_db/app -- \
+          west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_kvdb baltadb/app -- \
             -DCONFIG_BLOBDB_KVDB=y
 
       # The samples are the documentation people copy from, so they must keep
@@ -118,7 +118,7 @@ jobs:
       - name: Build samples/kvhash (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_sample_kvhash \
-            key_value_db/samples/kvhash
+            baltadb/samples/kvhash
 
       # app_perf_blob_db is the binary that gets flashed to produce the numbers
       # in app_perf_blob_db/RESULTS.md, and it exercises paths `app` does not:
@@ -130,7 +130,7 @@ jobs:
       - name: Build app_perf_blob_db (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_perf \
-            key_value_db/app_perf_blob_db
+            baltadb/app_perf_blob_db
 
       # app_perf_l0 produces the L0 cost model that turns a native_sim run
       # into a predicted hardware time, so it is flashed for exactly the same
@@ -140,36 +140,36 @@ jobs:
       - name: Build app_perf_l0 (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_perf_l0 \
-            key_value_db/app_perf_l0
+            baltadb/app_perf_l0
 
       - name: Build app_perf_l0 (nRF52840)
         run: |
           west build -p always -b nrf52840dk/nrf52840 -d build/nrf52_perf_l0 \
-            key_value_db/app_perf_l0
+            baltadb/app_perf_l0
 
       # app_diag is the firmware flashed to inspect a store on the board;
       # twister only runs its native_sim build.
       - name: Build app_diag (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_diag \
-            key_value_db/app_diag
+            baltadb/app_diag
 
       # Same reasoning for app_cbor_persondb: both frontends, because the shell
       # one pulls in a subsystem the benchmark build never links.
       - name: Build app_cbor_persondb — benchmark frontend (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_persondb \
-            key_value_db/app_cbor_persondb
+            baltadb/app_cbor_persondb
 
       # The nRF52840-DK has half the RAM (256 KB); the 64 KB sector buffer
       # leaves it at about 82 %, so keep the link checked.
       - name: Build app_cbor_persondb — benchmark frontend (nRF52840)
         run: |
           west build -p always -b nrf52840dk/nrf52840 -d build/nrf52_persondb \
-            key_value_db/app_cbor_persondb
+            baltadb/app_cbor_persondb
 
       - name: Build app_cbor_persondb — shell frontend (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_persondb_shell \
-            key_value_db/app_cbor_persondb -- \
+            baltadb/app_cbor_persondb -- \
             -DCONFIG_APP_CBOR_PERSONDB_FRONTEND_SHELL=y

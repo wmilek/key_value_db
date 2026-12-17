@@ -19,7 +19,7 @@ numbers and the analysis.
 
 ```bash
 # From the west workspace top-dir
-west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/dk_l0 key_value_db/app_perf_l0
+west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/dk_l0 baltadb/app_perf_l0
 nrfutil device program --firmware build/dk_l0/zephyr/zephyr.hex \
     --options chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,reset=RESET_SYSTEM \
     --serial-number <your-jlink-sn>
@@ -119,8 +119,8 @@ records them so a later `predict` can refuse a mismatched run.
 ## Afterwards
 
 ```bash
-python3 key_value_db/app_perf_l0/tools/l0_timing.py fit dk_l0.log \
-    -o key_value_db/app_perf_l0/models/mx25r64_nrf5340dk.json -v
+python3 baltadb/app_perf_l0/tools/l0_timing.py fit dk_l0.log \
+    -o baltadb/app_perf_l0/models/mx25r64_nrf5340dk.json -v
 ```
 
 Read the residual table `-v` prints before using the model. Then:
@@ -137,7 +137,7 @@ Read the residual table `-v` prints before using the model. Then:
 
   ```bash
   python3 …/l0_timing.py spec -m …/mx25r64_nrf5340dk.json \
-      --spec key_value_db/app_perf_l0/models/mx25r6435f_datasheet.json
+      --spec baltadb/app_perf_l0/models/mx25r6435f_datasheet.json
   ```
 
   `RESULTS.md` §5 has the expected outcome: everything inside the Ultra Low

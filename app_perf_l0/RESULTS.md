@@ -35,7 +35,7 @@ The flash simulator charges one flat cost per call — `k_busy_wait()` of
 no per-block term. That makes a `native_sim` run a test with a known answer.
 
 ```
-west build -b native_sim key_value_db/app_perf_l0 && ./build/zephyr/zephyr.exe > l0_sim.log
+west build -b native_sim baltadb/app_perf_l0 && ./build/zephyr/zephyr.exe > l0_sim.log
 ```
 
 ```
@@ -891,7 +891,7 @@ model believable.
 **Host side**, for completeness: `native_sim` produces **byte-identical**
 captures across three consecutive runs (253 `l0raw` rows each, `diff`-clean),
 so the harness contributes no variance of its own; the flash simulator has none
-to contribute. `west twister -T key_value_db -p native_sim` run twice gives
+to contribute. `west twister -T baltadb -p native_sim` run twice gives
 18/18 configurations and 209/209 test cases both times, with per-suite statuses
 identical. And `tools/selftest.py` passes both of its synthetic devices.
 

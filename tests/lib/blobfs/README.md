@@ -33,5 +33,5 @@ upgrade at the first `mkdir`, removing a directory whose Map is already gone,
 a listing stepping past a broken entry, and the single-mount limit.
 
 ```shell
-west twister -T key_value_db/tests/lib/blobfs -p native_sim -v --inline-logs
+west twister -T baltadb/tests/lib/blobfs -p native_sim -v --inline-logs
 ```

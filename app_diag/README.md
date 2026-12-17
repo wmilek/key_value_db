@@ -80,7 +80,7 @@ Pass any of these as `-D` options to match another firmware.
 ## Host tool (native_sim)
 
 ```bash
-west build -b native_sim -d build/diag key_value_db/app_diag
+west build -b native_sim -d build/diag baltadb/app_diag
 ```
 
 On `native_sim` the store has a simulated flash device of its own. The
@@ -141,8 +141,8 @@ lines does no harm: `verify` drops a damaged line and names the
 ```bash
 printf 'blob_db mount\nblob_db export\n' | \
   ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=10 > dump.log
-python3 key_value_db/scripts/blob_db_export.py verify dump.log
-python3 key_value_db/scripts/blob_db_export.py extract dump.log -o store/
+python3 baltadb/scripts/blob_db_export.py verify dump.log
+python3 baltadb/scripts/blob_db_export.py extract dump.log -o store/
 ```
 
 Restoring into a new image on the host is a pipe. `-no-rt` runs the
@@ -150,7 +150,7 @@ simulation as fast as the host can, so a large dump does not take its
 simulated time in real time:
 
 ```bash
-python3 key_value_db/scripts/blob_db_export.py commands --format dump.log | \
+python3 baltadb/scripts/blob_db_export.py commands --format dump.log | \
   ./build/diag/zephyr/zephyr.exe --kvdb=restored.bin -no-rt -stop_at=600
 ```
 
@@ -235,7 +235,7 @@ one needs the whole reference graph, which is step 4 of the
 ## On the device (nRF5340-DK)
 
 ```bash
-west build -b nrf5340dk/nrf5340/cpuapp -d build/diag_dk key_value_db/app_diag
+west build -b nrf5340dk/nrf5340/cpuapp -d build/diag_dk baltadb/app_diag
 ```
 
 The shell runs on the board's console UART. The storage partition is the first
@@ -245,7 +245,7 @@ The shell runs on the board's console UART. The storage partition is the first
 ## On the device (nRF54L15-DK)
 
 ```bash
-west build -b nrf54l15dk/nrf54l15/cpuapp -d build/diag_n54 key_value_db/app_diag
+west build -b nrf54l15dk/nrf54l15/cpuapp -d build/diag_n54 baltadb/app_diag
 ```
 
 The shell runs on the board's first VCOM. The storage partition is the whole
