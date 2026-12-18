@@ -72,7 +72,7 @@ timed loops, which also hides the two lines that confirm the geometry. To see
 them, one throwaway build:
 
 ```sh
-west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/dk_geom key_value_db/app_perf_blob_db -- \
+west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/dk_geom baltadb/app_perf_blob_db -- \
     -DCONFIG_BLOB_DB_LOG_LEVEL_INF=y -DCONFIG_APP_PERF_BLOB_DB_N_OPS=10 \
     -DCONFIG_APP_PERF_BLOB_DB_N_LARGE=1 -DCONFIG_APP_PERF_BLOB_DB_N_PART=4
 ```

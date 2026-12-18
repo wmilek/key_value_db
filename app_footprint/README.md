@@ -55,13 +55,13 @@ in `RESULTS.md` were taken with SDK 1.0.1.
 
 ```
 # one rung
-west build -b nrf5340dk/nrf5340/cpuapp key_value_db/app_footprint \
-  -- -DEXTRA_CONF_FILE="$PWD/key_value_db/app_footprint/stages/01_log.conf;$PWD/key_value_db/app_footprint/stages/02_flash.conf"
+west build -b nrf5340dk/nrf5340/cpuapp baltadb/app_footprint \
+  -- -DEXTRA_CONF_FILE="$PWD/baltadb/app_footprint/stages/01_log.conf;$PWD/baltadb/app_footprint/stages/02_flash.conf"
 
 # the whole matrix (~30 builds, ~1 min each), attributed
-python3 key_value_db/app_footprint/footprint.py
-python3 key_value_db/app_footprint/footprint.py --only s04 p0   # rebuild some
-python3 key_value_db/app_footprint/footprint.py --no-build      # re-analyse
+python3 baltadb/app_footprint/footprint.py
+python3 baltadb/app_footprint/footprint.py --only s04 p0   # rebuild some
+python3 baltadb/app_footprint/footprint.py --no-build      # re-analyse
 ```
 
 Builds go to `<workspace>/build/footprint/<id>`, results to

@@ -40,5 +40,5 @@ west flash
 Twister builds and runs them alongside the test suites:
 
 ```shell
-west twister -T key_value_db/samples -p native_sim -v --inline-logs
+west twister -T baltadb/samples -p native_sim -v --inline-logs
 ```

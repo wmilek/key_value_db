@@ -1,5 +1,5 @@
 # Lets Twister build (and, on native_sim, run) the sample:
-#   west twister -T key_value_db/samples -p native_sim -v --inline-logs
+#   west twister -T baltadb/samples -p native_sim -v --inline-logs
 sample:
   description: kvhash (L2 Map shape) operations, step by step
   name: kvhash-basics

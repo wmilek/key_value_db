@@ -132,9 +132,9 @@ on top of them. They bundle several toggles, so `footprint.py` does not build
 them. Build them by hand:
 
 ```
-west build -b nrf5340dk/nrf5340/cpuapp key_value_db/app_cbor_persondb -- \
-  -DEXTRA_CONF_FILE="$PWD/key_value_db/app_footprint/variants/persondb_minimal.conf" \
-  -DEXTRA_DTC_OVERLAY_FILE="$PWD/key_value_db/app_footprint/variants/persondb_minimal.overlay"
+west build -b nrf5340dk/nrf5340/cpuapp baltadb/app_cbor_persondb -- \
+  -DEXTRA_CONF_FILE="$PWD/baltadb/app_footprint/variants/persondb_minimal.conf" \
+  -DEXTRA_DTC_OVERLAY_FILE="$PWD/baltadb/app_footprint/variants/persondb_minimal.overlay"
 ```
 
 Each row adds one toggle to the row above it. RAM is listed for reference only,
@@ -220,9 +220,9 @@ and the TF-PSA-Crypto settings in
 cannot name the header by a relative path, so it goes on the command line:
 
 ```
-west build -b nrf5340dk/nrf5340/cpuapp key_value_db/app_cbor_persondb -- \
-  -DEXTRA_CONF_FILE="$PWD/key_value_db/app_footprint/variants/persondb_ubi_minimal.conf" \
-  -DCONFIG_TF_PSA_CRYPTO_USER_CONFIG_FILE=\"$PWD/key_value_db/app_footprint/variants/persondb_ubi_psa.h\"
+west build -b nrf5340dk/nrf5340/cpuapp baltadb/app_cbor_persondb -- \
+  -DEXTRA_CONF_FILE="$PWD/baltadb/app_footprint/variants/persondb_ubi_minimal.conf" \
+  -DCONFIG_TF_PSA_CRYPTO_USER_CONFIG_FILE=\"$PWD/baltadb/app_footprint/variants/persondb_ubi_psa.h\"
 ```
 
 Each row adds one setting to the row above it:

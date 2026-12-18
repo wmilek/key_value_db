@@ -1,15 +1,15 @@
 # BaltaDB
 
-<a href="https://github.com/wmilek/key_value_db/actions/workflows/build.yml?query=branch%3Amain">
-  <img alt="Build" src="https://github.com/wmilek/key_value_db/actions/workflows/build.yml/badge.svg?branch=main">
+<a href="https://github.com/wmilek/baltadb/actions/workflows/build.yml?query=branch%3Amain">
+  <img alt="Build" src="https://github.com/wmilek/baltadb/actions/workflows/build.yml/badge.svg?branch=main">
 </a>
-<a href="https://github.com/wmilek/key_value_db/actions/workflows/docs.yml?query=branch%3Amain">
-  <img alt="Documentation build" src="https://github.com/wmilek/key_value_db/actions/workflows/docs.yml/badge.svg?branch=main">
+<a href="https://github.com/wmilek/baltadb/actions/workflows/docs.yml?query=branch%3Amain">
+  <img alt="Documentation build" src="https://github.com/wmilek/baltadb/actions/workflows/docs.yml/badge.svg?branch=main">
 </a>
-<a href="https://wmilek.github.io/key_value_db">
+<a href="https://wmilek.github.io/baltadb">
   <img alt="Documentation" src="https://img.shields.io/badge/documentation-3D578C?logo=sphinx&logoColor=white">
 </a>
-<a href="https://wmilek.github.io/key_value_db/doxygen">
+<a href="https://wmilek.github.io/baltadb/doxygen">
   <img alt="API Documentation" src="https://img.shields.io/badge/API-documentation-3D578C?logo=c&logoColor=white">
 </a>
 
@@ -166,7 +166,7 @@ You need a working Zephyr development environment — follow the official
 
 ```shell
 # initialize my-workspace for BaltaDB (main branch)
-west init -m https://github.com/wmilek/key_value_db --mr main my-workspace
+west init -m https://github.com/wmilek/baltadb --mr main my-workspace
 cd my-workspace
 west update
 ```
@@ -183,10 +183,10 @@ From the workspace top directory:
 
 ```shell
 # the blob_db demo, on the host simulator
-west build -b native_sim key_value_db/app
+west build -b native_sim baltadb/app
 
 # ...or on hardware
-west build -b nrf5340dk/nrf5340/cpuapp key_value_db/app
+west build -b nrf5340dk/nrf5340/cpuapp baltadb/app
 west flash
 ```
 
@@ -216,7 +216,7 @@ above get it with no extra flags. To opt out and store directly on the raw
 partition — faster, but no wear leveling and no bad-block handling:
 
 ```shell
-west build -b native_sim key_value_db/app -- -DCONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+west build -b native_sim baltadb/app -- -DCONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
 ```
 
 Two things to know before switching a real device:
@@ -244,9 +244,9 @@ Two things to know before switching a real device:
 The ztest suites all run on `native_sim`:
 
 ```shell
-west twister -T key_value_db -p native_sim -v --inline-logs   # tests + samples + app builds
-west twister -T key_value_db/tests -p native_sim              # tests only
-west twister -T key_value_db/samples -p native_sim            # samples only
+west twister -T baltadb -p native_sim -v --inline-logs   # tests + samples + app builds
+west twister -T baltadb/tests -p native_sim              # tests only
+west twister -T baltadb/samples -p native_sim            # samples only
 ```
 
 The samples are not only built but *run*: each one's console narration is

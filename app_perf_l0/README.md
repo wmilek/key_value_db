@@ -205,7 +205,7 @@ residuals slightly prettier.
 ### 1. Measure the board
 
 ```shell
-west build -b nrf5340dk/nrf5340/cpuapp key_value_db/app_perf_l0
+west build -b nrf5340dk/nrf5340/cpuapp baltadb/app_perf_l0
 west flash
 # capture the console; see RUN_ON_DK.md
 ```
@@ -238,11 +238,11 @@ fragment that give `native_sim` the target's **shape** (not its timing — nothi
 in the flash simulator models that):
 
 ```shell
-west build -b native_sim key_value_db/app_perf_blob_db \
+west build -b native_sim baltadb/app_perf_blob_db \
   -DCONFIG_BLOB_DB_BACKEND_FLASH_AREA=y \
   -DCONFIG_BLOB_DB_LOG_LEVEL_INF=y \
-  -DEXTRA_DTC_OVERLAY_FILE=$PWD/key_value_db/app_perf_l0/geometry/mx25r64.overlay \
-  -DEXTRA_CONF_FILE=$PWD/key_value_db/app_perf_l0/geometry/mx25r64.conf
+  -DEXTRA_DTC_OVERLAY_FILE=$PWD/baltadb/app_perf_l0/geometry/mx25r64.overlay \
+  -DEXTRA_CONF_FILE=$PWD/baltadb/app_perf_l0/geometry/mx25r64.conf
 ./build/zephyr/zephyr.exe --flash=perf_mx25r64.bin --flash_erase > run.log
 ```
 

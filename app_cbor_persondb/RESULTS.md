@@ -451,8 +451,8 @@ The convenient route is the Zephyr CI image, which is what
 
 ```
 docker run --rm -v "$PWD/..:/ws" -w /ws ghcr.io/zephyrproject-rtos/ci:latest bash -c \
-  'west init -l key_value_db && west update --narrow -o=--depth=1 && \
-   west build -p always -b nrf5340dk/nrf5340/cpuapp key_value_db/app_cbor_persondb \
+  'west init -l baltadb && west update --narrow -o=--depth=1 && \
+   west build -p always -b nrf5340dk/nrf5340/cpuapp baltadb/app_cbor_persondb \
               -t ram_report'
 ```
 
