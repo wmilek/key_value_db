@@ -44,6 +44,11 @@ static uint8_t ml_save[2][MI_SECTOR_SZ];
 static void ml_before(void *fixture)
 {
 	ARG_UNUSED(fixture);
+	/* The images here are unprotected masters, built byte by byte: a
+	 * protected build refuses them all for want of a K_meta MAC. The log
+	 * mechanics do not depend on the record size; protect.c forges what a
+	 * protected master must refuse. */
+	Z_TEST_SKIP_IFDEF(CONFIG_BLOB_DB_PROTECTED);
 	blob_db_unmount();
 	zassert_ok(blob_db_mount(), "mount failed in setup");
 	zassert_ok(blob_db_format(), "format failed in setup");

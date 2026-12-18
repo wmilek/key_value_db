@@ -21,9 +21,11 @@
 
 #include <app/lib/blob_db.h>
 #include <app/lib/blob_db_iostats.h>
+#include <app/lib/blob_db_security.h>
 #include <app/lib/blob_db_test.h>
 
 #include "blob_db_internal.h"
+#include "blob_db_protect.h"
 #include "blob_db_slot_index.h"
 #include "blob_db_store.h"
 
@@ -42,6 +44,7 @@ static int bind_root_empty(void);
 static int invalidate_buckets(int skip_bid);
 static int format_whole_store(void);
 static bool bucket_hdr_valid(const uint8_t *buf, uint16_t bid);
+static int bucket_hdr_authentic(const uint8_t *buf, uint16_t bid);
 
 /* The on-flash prefix of a slot: header then id, contiguous. These 12 bytes
  * are enough to size a slot and know whose it is, which is what lets the walk
@@ -51,6 +54,49 @@ struct __packed slot_head {
 	uint64_t id;
 };
 BUILD_ASSERT(sizeof(struct slot_head) == 12, "slot_head layout drift");
+
+/* Slot layout -------------------------------------------------------------
+ *
+ *     slot_head (12) | [nonce] | payload[val_len] | [tag] | crc16 | pad
+ *
+ * The nonce is stored only by an appended AEAD slot, the tag only in a
+ * protected store; both are zero-length otherwise, so an unprotected slot is
+ * byte for byte what it always was. The size comes from flags and val_len
+ * alone, so the walk still strides without reading a payload. */
+
+static inline size_t slot_nonce_len(uint8_t flags)
+{
+	return (flags & BLOB_DB_SLOT_F_COMPACTED) ? 0 : BLOB_DB_NONCE_LEN;
+}
+
+/* Bytes before the CRC, which covers all of them. */
+static inline size_t slot_crc_off(uint8_t flags, uint16_t val_len)
+{
+	return sizeof(struct slot_head) + slot_nonce_len(flags) + val_len +
+	       BLOB_DB_TAG_LEN;
+}
+
+/* Offset of the payload within the slot. */
+static inline size_t slot_payload_off(uint8_t flags)
+{
+	return sizeof(struct slot_head) + slot_nonce_len(flags);
+}
+
+/* AEAD: the leading bytes of the payload kept in the clear and authenticated
+ * as associated data: a segment's owner and sequence, so the mount-time sweep
+ * can tell owners without decrypting. */
+static inline size_t slot_clear_len(uint8_t flags, uint16_t val_len)
+{
+#if defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
+	if ((flags & BLOB_DB_SLOT_F_SEGMENT) &&
+	    val_len >= sizeof(struct blob_db_seg_hdr)) {
+		return sizeof(struct blob_db_seg_hdr);
+	}
+#endif
+	ARG_UNUSED(flags);
+	ARG_UNUSED(val_len);
+	return 0;
+}
 
 /* Result of one streaming pass over a bucket. */
 struct bucket_scan {
@@ -68,7 +114,7 @@ struct bucket_scan {
 					 * slot_foreign_head()                */
 };
 
-static int read_bucket_hdr(uint16_t bid, bool *valid);
+static int read_bucket_hdr(uint16_t bid, bool mac, bool *valid);
 static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 			   struct bucket_scan *out);
 static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst);
@@ -101,7 +147,7 @@ static inline void idx_invalidate(void);
 
 /* One master record, padded to the largest write unit. */
 #define BLOB_DB_MASTER_REC_MAX                                                 \
-	ROUND_UP(sizeof(struct blob_db_master_rec), BLOB_DB_MAX_WRITE_ALIGN)
+	ROUND_UP(BLOB_DB_MASTER_REC_LEN, BLOB_DB_MAX_WRITE_ALIGN)
 
 /* The one sector-sized scratch buffer. Every read-a-bucket op (mount, get,
  * update, delete, exists, count, iterate) reads into it, and compaction
@@ -175,7 +221,53 @@ static struct {
 	uint16_t  maint_scanned;   /* buckets it has looked at since */
 	uint64_t  fresh_floor;     /* next_id at mount: ids >= it were not on flash then */
 	uint64_t  max_appended;    /* highest id given a slot since mount */
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	uint8_t   store_uuid[BLOB_DB_UUID_LEN]; /* drawn at format; in every key */
+#endif
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	uint64_t  seq;             /* RAM: next nonce counter value */
+	uint64_t  seq_hint;        /* durable leading ceiling on seq */
+	uint32_t  salt;            /* random per open, bit 7 of byte 0 clear */
+#endif
 } st;
+
+/* Damage and tampering, for the application (<app/lib/blob_db_security.h>).
+ * blob_db has acted on what it found by the time this runs. */
+__weak void blob_db_event(enum blob_db_event_kind kind,
+			  enum blob_db_event_layer layer, uint32_t where)
+{
+	static const char *const kinds[] = { "corrupt", "tampered" };
+	static const char *const layers[] = { "ubi", "master", "bucket", "slot" };
+
+	LOG_WRN("event: %s %s 0x%08x", layers[layer], kinds[kind], where);
+}
+
+/* Close the store and drop the keys opened with it. */
+static void store_close(void)
+{
+	blob_db_store_close();
+#if defined(CONFIG_BLOB_DB_KEYS)
+	blob_db_keys_close();
+#endif
+}
+
+/* On-flash size of a slot with these flags and payload length. Rounded up to
+ * the backing device's write-block-size so writes always land on aligned
+ * boundaries. Any padding bytes read back as the erased value (0xff) and
+ * don't affect the CRC, which sits at slot_crc_off(), before the padding. */
+static inline size_t slot_size_of(uint8_t flags, uint16_t val_len)
+{
+	const size_t base = slot_crc_off(flags, val_len) + sizeof(uint16_t);
+	const size_t a = st.write_align ? st.write_align : 1;
+
+	return (base + a - 1) & ~(a - 1);
+}
+
+/* Size of a slot this build appends. */
+static inline size_t slot_size_for(uint16_t val_len)
+{
+	return slot_size_of(0, val_len);
+}
 
 static inline off_t peb_offset(uint16_t peb)
 {
@@ -282,17 +374,84 @@ static uint32_t master_hdr_crc(const struct blob_db_master_hdr *h)
 			  offsetof(struct blob_db_master_hdr, hdr_crc32));
 }
 
-/* A record's CRC covers LE32(rot_gen) of its header too (D16). */
-static uint32_t master_rec_crc(uint32_t rot_gen,
-			       const struct blob_db_master_rec *r)
+/* A record's CRC covers LE32(rot_gen) of its header too (D16), and the first
+ * @p len bytes of the record: up to the CRC, which in a protected record sits
+ * after the MAC. */
+static uint32_t master_rec_crc(uint32_t rot_gen, const uint8_t *rec,
+			       size_t len)
 {
 	uint8_t gen[4];
 
 	sys_put_le32(rot_gen, gen);
-	return crc32_ieee_update(crc32_ieee(gen, sizeof(gen)),
-				 (const uint8_t *)r,
-				 offsetof(struct blob_db_master_rec, crc32));
+	return crc32_ieee_update(crc32_ieee(gen, sizeof(gen)), rec, len);
 }
+
+/* Offset of a record's CRC: after the body, or after the body and the MAC. */
+#define MASTER_REC_CRC_OFF  (BLOB_DB_MASTER_REC_LEN - sizeof(uint32_t))
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+/* AES-CMAC-128(K_meta, LE32(rot_gen) || body), the record's MAC (§3.2). */
+static int master_rec_mac(uint32_t rot_gen, const uint8_t *rec, bool verify,
+			  uint8_t *mac)
+{
+	uint8_t gen[4];
+
+	sys_put_le32(rot_gen, gen);
+
+	const struct blob_db_iov iov[] = {
+		{ gen, sizeof(gen) }, { rec, BLOB_DB_MASTER_REC_BODY },
+	};
+
+	return verify ? blob_db_meta_verify(iov, ARRAY_SIZE(iov), mac)
+		      : blob_db_meta_mac(iov, ARRAY_SIZE(iov), mac);
+}
+
+/* Check the tail CRC and the MAC of a protected header whose body verified,
+ * setting *@p cls. K_meta depends on the uuid inside the header, so derive for
+ * that uuid: a forged uuid only yields a key under which nothing verifies. A
+ * MAC that fails over CRCs that verify is tampering, and classifies as
+ * corrupt, as rot does (§3.1): refusing the store would protect nothing,
+ * since anyone who can write the flash can force the same fallback by
+ * breaking a CRC. Returns a negative errno only when the crypto backend
+ * fails, which says nothing about the sector. */
+static int master_authenticate(uint8_t slot, const uint8_t *buf,
+			       enum master_class *cls)
+{
+	const struct blob_db_master_hdr *h = (const void *)buf;
+	const struct blob_db_master_tail *t =
+		(const void *)(buf + sizeof(struct blob_db_master_hdr));
+
+	*cls = MASTER_CORRUPT;
+	if (t->tail_crc32 != crc32_ieee(buf, offsetof(struct blob_db_master_tail,
+						      tail_crc32) +
+						 sizeof(*h))) {
+		LOG_WRN("master %u: tail CRC mismatch — treating as corrupt",
+			slot);
+		blob_db_event(BLOB_DB_EVENT_CORRUPT, BLOB_DB_EVENT_MASTER, slot);
+		return 0;
+	}
+
+	int rc = blob_db_keys_derive(h->store_uuid);
+
+	if (rc == 0) {
+		const struct blob_db_iov iov = { buf, sizeof(*h) };
+
+		rc = blob_db_meta_verify(&iov, 1, t->mac);
+	}
+	if (rc == -EBADMSG) {
+		LOG_ERR("master %u: header MAC does not verify — ignoring it",
+			slot);
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_MASTER, slot);
+		return 0;
+	}
+	if (rc < 0) {
+		LOG_ERR("master %u: cannot authenticate (%d)", slot, rc);
+		return rc;
+	}
+	*cls = MASTER_OK;
+	return 0;
+}
+#endif /* CONFIG_BLOB_DB_PROTECTED */
 
 /* Read and classify the header of master sector @p slot. */
 static int master_classify(uint8_t slot, struct blob_db_master_hdr *out,
@@ -355,8 +514,17 @@ static int master_classify(uint8_t slot, struct blob_db_master_hdr *out,
 	if (out->hdr_crc32 != master_hdr_crc(out)) {
 		LOG_WRN("master %u: header CRC mismatch — treating as corrupt",
 			slot);
+		blob_db_event(BLOB_DB_EVENT_CORRUPT, BLOB_DB_EVENT_MASTER, slot);
 		return 0;   /* MASTER_CORRUPT */
 	}
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* A header of this build's suite carries a MAC and a tail; any other
+	 * is refused by master_accept(), which needs no MAC to say no. */
+	if (out->suite == BLOB_DB_BUILD_SUITE &&
+	    out->prefix.hdr_len == BLOB_DB_BUILD_HDR_LEN) {
+		return master_authenticate(slot, buf, cls);
+	}
+#endif
 	*cls = MASTER_OK;
 	return 0;
 }
@@ -372,6 +540,9 @@ static int master_accept(uint8_t slot, const struct blob_db_master_hdr *h)
 
 	if (missing & ~BLOB_DB_LIB_INCOMPAT) {
 		what = "an incompat feature this build does not know";
+	} else if (missing & BLOB_DB_FEAT_PROTECTED) {
+		what = "PROTECTED, and this build is unprotected "
+		       "(CONFIG_BLOB_DB_PROTECT)";
 	} else if (missing & BLOB_DB_FEAT_LARGE_PAYLOADS) {
 		what = "LARGE_PAYLOADS, which this build is configured without "
 		       "(CONFIG_BLOB_DB_LARGE_PAYLOADS)";
@@ -382,7 +553,9 @@ static int master_accept(uint8_t slot, const struct blob_db_master_hdr *h)
 		/* No read-only mount yet: refused like incompat (§4.1). */
 		what = "a ro_compat feature this build does not know";
 	} else if ((BLOB_DB_BUILD_REQUIRED & ~h->incompat) != 0) {
-		what = "no feature this build requires";
+		/* A protected build meets an unprotected store: obeying it
+		 * would serve plaintext nobody authenticated (§4.3). */
+		what = "no PROTECTED feature, and this build is protected";
 	} else if (h->suite != BLOB_DB_BUILD_SUITE ||
 		   h->prefix.hdr_len != BLOB_DB_BUILD_HDR_LEN) {
 		what = "another protection suite";
@@ -423,11 +596,40 @@ struct master_log {
 	struct blob_db_master_rec rec;
 };
 
-static bool master_rec_ok(uint32_t rot_gen, const uint8_t *slot, uint16_t i,
-			  struct blob_db_master_rec *out)
+/* Whether record slot @p i holds a record that verifies under rot_gen: CRC
+ * (damage), then, protected, MAC (tampering). Its body goes to @p out. */
+static bool master_rec_ok(uint8_t sector, uint32_t rot_gen, const uint8_t *slot,
+			  uint16_t i, struct blob_db_master_rec *out)
 {
-	memcpy(out, slot, sizeof(*out));
-	return out->rec_no == i && out->crc32 == master_rec_crc(rot_gen, out);
+	uint32_t crc;
+
+	memcpy(out, slot, BLOB_DB_MASTER_REC_BODY);
+	memcpy(&crc, slot + MASTER_REC_CRC_OFF, sizeof(crc));
+	if (out->rec_no != i ||
+	    crc != master_rec_crc(rot_gen, slot, MASTER_REC_CRC_OFF)) {
+		return false;
+	}
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	const int rc = master_rec_mac(rot_gen, slot, true,
+				      (uint8_t *)slot + BLOB_DB_MASTER_REC_BODY);
+
+	if (rc != 0) {
+		if (rc == -EBADMSG) {
+			LOG_ERR("master %u record %u: MAC does not verify",
+				sector, i);
+			blob_db_event(BLOB_DB_EVENT_TAMPERED,
+				      BLOB_DB_EVENT_MASTER, sector);
+		} else {
+			LOG_ERR("master %u record %u: cannot authenticate (%d)",
+				sector, i, rc);
+		}
+		return false;
+	}
+#else
+	ARG_UNUSED(sector);
+#endif
+	out->crc32 = crc;
+	return true;
 }
 
 /* Read record slot i of a master sector into g_bbuf. */
@@ -472,7 +674,8 @@ static int master_log_load(uint8_t slot, uint32_t rot_gen,
 		if (rc < 0) {
 			return rc;
 		}
-		if (master_rec_ok(rot_gen, g_bbuf, (uint16_t)i, &log->rec)) {
+		if (master_rec_ok(slot, rot_gen, g_bbuf, (uint16_t)i,
+				  &log->rec)) {
 			log->newest = i;
 			break;
 		}
@@ -493,18 +696,39 @@ static void master_rec_fill(struct blob_db_master_rec *r)
 
 	memset(r, 0, sizeof(*r));
 	r->next_id_hint = st.ceiling_reset ? want : MAX(st.next_id_hint, want);
-	r->seq_hint     = 0;   /* unprotected */
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	/* The nonce ceiling follows the same rule (D14), and is never
+	 * lowered: not even erase_all may reuse a nonce under the same key. */
+	r->seq_hint     = MAX(st.seq_hint, st.seq + 1 + CONFIG_BLOB_DB_SEQ_STEP);
+#else
+	r->seq_hint     = 0;
+#endif
 	r->seg_owner    = st.seg_owner;
 	r->fuses        = st.fuses;
 }
 
-static void master_rec_stage(uint8_t *buf, struct blob_db_master_rec *r,
-			     uint32_t rec_no, uint32_t rot_gen)
+/* Lay record @p r out in @p buf (st.rec_size bytes): body, then the CRC, or,
+ * protected, the MAC and then the CRC; 0xff to R. */
+static int master_rec_stage(uint8_t *buf, struct blob_db_master_rec *r,
+			    uint32_t rec_no, uint32_t rot_gen)
 {
+	uint32_t crc;
+
 	r->rec_no = rec_no;
-	r->crc32  = master_rec_crc(rot_gen, r);
 	memset(buf, 0xff, st.rec_size);
-	memcpy(buf, r, sizeof(*r));
+	memcpy(buf, r, BLOB_DB_MASTER_REC_BODY);
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	const int rc = master_rec_mac(rot_gen, buf, false,
+				      buf + BLOB_DB_MASTER_REC_BODY);
+
+	if (rc < 0) {
+		return rc;
+	}
+#endif
+	crc = master_rec_crc(rot_gen, buf, MASTER_REC_CRC_OFF);
+	memcpy(buf + MASTER_REC_CRC_OFF, &crc, sizeof(crc));
+	r->crc32 = crc;
+	return 0;
 }
 
 /* Replace master sector @p slot with a header at @p rot_gen and record[0]
@@ -531,17 +755,39 @@ static int master_write_sector(uint8_t slot, uint32_t rot_gen,
 	h->ro_compat       = st.ro_compat;
 	h->compat          = st.compat;
 	h->suite           = BLOB_DB_BUILD_SUITE;
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	memcpy(h->store_uuid, st.store_uuid, sizeof(h->store_uuid));
+#endif
 	h->max_payload_len = CONFIG_BLOB_DB_MAX_PAYLOAD_LEN;
 	h->write_align     = (uint16_t)st.write_align;
 	h->hdr_crc32       = master_hdr_crc(h);
 
-	master_rec_stage(buf + BLOB_DB_MASTER_LOG_OFF, r, 0, rot_gen);
+	int rc;
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	struct blob_db_master_tail *t =
+		(struct blob_db_master_tail *)(buf + sizeof(*h));
+	const struct blob_db_iov iov = { buf, sizeof(*h) };
+
+	rc = blob_db_meta_mac(&iov, 1, t->mac);
+	if (rc < 0) {
+		return rc;
+	}
+	t->tail_crc32 = crc32_ieee(buf, sizeof(*h) +
+				   offsetof(struct blob_db_master_tail,
+					    tail_crc32));
+#endif
+
+	rc = master_rec_stage(buf + BLOB_DB_MASTER_LOG_OFF, r, 0, rot_gen);
+	if (rc < 0) {
+		return rc;
+	}
 
 	IO_CAUSE(master_rotations);
 	IO_CAUSE(master_records);
 
-	const int rc = blob_db_store_replace(peb_offset(slot), buf,
-					     BLOB_DB_MASTER_LOG_OFF + st.rec_size);
+	rc = blob_db_store_replace(peb_offset(slot), buf,
+				   BLOB_DB_MASTER_LOG_OFF + st.rec_size);
 
 	if (rc < 0) {
 		LOG_ERR("master %u write failed: %d", slot, rc);
@@ -597,7 +843,11 @@ static int master_commit_how(bool force_rotate)
 				 BLOB_DB_MASTER_LOG_OFF +
 				 (off_t)st.log_next * st.rec_size;
 
-		master_rec_stage(buf, &r, st.log_next, st.rot_gen);
+		rc = master_rec_stage(buf, &r, st.log_next, st.rot_gen);
+		if (rc < 0) {
+			/* Nothing written: the slot is still erased. */
+			return rc;
+		}
 		IO_CAUSE(master_records);
 		rc = blob_db_store_write(at, buf, st.rec_size);
 		st.log_next++;   /* also on failure: that slot is not erased */
@@ -610,6 +860,9 @@ static int master_commit_how(bool force_rotate)
 	st.ceiling_reset = false;
 	if (rc == 0) {
 		st.next_id_hint = r.next_id_hint;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+		st.seq_hint = r.seq_hint;
+#endif
 	}
 	return rc;
 }
@@ -633,10 +886,36 @@ static int master_commit_rotate(void)
  * that after a format no master sector reads erased except inside a rotation,
  * and mount can treat an erased sector beside an ok one as doubt. The caller
  * has emptied the buckets first. */
+/* Start a new store incarnation: a fresh uuid, so fresh keys, and with them a
+ * nonce counter that may start again. Every format calls this, through
+ * master_format(), before its first master write. */
+static int store_new_identity(void)
+{
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	int rc = blob_db_random(st.store_uuid, sizeof(st.store_uuid));
+
+	if (rc == 0) {
+		rc = blob_db_keys_derive(st.store_uuid);
+	}
+	if (rc < 0) {
+		return rc;
+	}
+#endif
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	st.seq = 0;
+	st.seq_hint = 0;   /* the first record carries a ceiling ahead */
+#endif
+	return 0;
+}
+
 static int master_format(void)
 {
 	struct blob_db_master_rec r;
-	int rc;
+	int rc = store_new_identity();
+
+	if (rc < 0) {
+		return rc;
+	}
 
 	st.next_id       = 2;
 	st.seg_owner     = 0;
@@ -660,6 +939,9 @@ static int master_format(void)
 	st.log_next      = 1;
 	st.log_failed    = false;
 	st.next_id_hint  = r.next_id_hint;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	st.seq_hint      = r.seq_hint;
+#endif
 	return 0;
 }
 
@@ -680,6 +962,67 @@ static int persist_next_id_hint(void)
 	return 0;
 }
 
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+/* Take the next nonce counter value for an appended slot, appending a record
+ * first when it has reached the durable ceiling (persist first, then use, as
+ * for ids). Every record raises the ceiling (D14), so this rarely writes. If
+ * an attacker rolls the master back, the device resumes at an old ceiling;
+ * the per-open salt in front of the counter still keeps the nonces apart,
+ * barring a 2^-31 match. */
+static int seq_take(uint64_t *seq)
+{
+	if (st.seq >= st.seq_hint) {
+		const int rc = master_commit();
+
+		if (rc < 0) {
+			LOG_ERR("persist seq_hint failed: %d", rc);
+			return rc;
+		}
+		if (st.seq >= st.seq_hint) {
+			return -EIO;
+		}
+	}
+	*seq = st.seq++;
+	return 0;
+}
+
+/* An appended slot's nonce: salt (4) || LE64(seq). The salt is drawn with bit
+ * 7 of its byte 0 clear, which is what keeps it apart from every compacted
+ * nonce (§6.2). */
+static void nonce_make(uint8_t *nonce, uint32_t salt, uint64_t seq)
+{
+	sys_put_le32(salt, nonce);
+	sys_put_le64(seq, nonce + sizeof(uint32_t));
+}
+
+/* A COMPACTED slot's nonce, from its bucket header's 12-byte cbase and the
+ * slot's offset in the bucket (§6.2):
+ *
+ *     N = BE96(2^95 | ((c + offset) mod 2^95)),  c = BE96^-1(cbase)
+ *
+ * False when cbase is not a base -- bit 7 of byte 0 clear, as in a bucket
+ * never compacted -- and the slot then cannot open. */
+static bool compacted_nonce(const uint8_t *cbase, off_t off, uint8_t *nonce)
+{
+	if (!(cbase[0] & 0x80)) {
+		return false;
+	}
+	memcpy(nonce, cbase, BLOB_DB_NONCE_LEN);
+	nonce[0] &= 0x7f;
+
+	uint64_t add = (uint64_t)off;
+
+	for (int i = BLOB_DB_NONCE_LEN - 1; i >= 0 && add != 0; i--) {
+		const uint64_t v = (uint64_t)nonce[i] + (add & 0xff);
+
+		nonce[i] = (uint8_t)v;
+		add = (add >> 8) + (v >> 8);
+	}
+	nonce[0] = (nonce[0] & 0x7f) | 0x80;   /* mod 2^95, then the bit */
+	return true;
+}
+#endif /* CONFIG_BLOB_DB_PROTECT_AEAD */
+
 /* Bucket scan ----------------------------------------------------------- */
 
 static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
@@ -692,21 +1035,25 @@ static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 		return rc;
 	}
 
-	if (memcmp(bhdr.magic, BUCKET_MAGIC, 4) != 0) {
-		return 0; /* unformatted — no entries */
-	}
-	if (bhdr.hdr_crc32 != hdr_crc32(&bhdr, sizeof(bhdr))) {
-		LOG_WRN("bucket %u header CRC bad; ignoring", bid);
+	/* Unformatted, or a header that cannot be trusted: no ids to count.
+	 * The latter is never formatted over (bucket_check()), so its ids
+	 * cannot meet the counter again either. A protected store checks the
+	 * MAC here, in the scan it already makes: a bucket that fails stays
+	 * out of the slot index and answers -EIO when it is used. */
+	if (!bucket_hdr_valid((const uint8_t *)&bhdr, bid)) {
 		return 0;
 	}
-	if (bhdr.bucket_id != bid) {
-		LOG_WRN("bucket %u header claims bid %u; ignoring", bid, bhdr.bucket_id);
+	rc = bucket_hdr_authentic((const uint8_t *)&bhdr, bid);
+	if (rc == -EBADMSG) {
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_BUCKET, bid);
 		return 0;
+	}
+	if (rc < 0) {
+		return rc;
 	}
 
 	off_t cursor = BLOB_DB_BUCKET_DATA_OFF;
-	const size_t min_slot = sizeof(struct blob_db_slot_hdr) +
-				 sizeof(uint64_t) + sizeof(uint16_t);
+	const size_t min_slot = BLOB_DB_SLOT_MIN_OVERHEAD;
 
 	blob_db_sidx_begin(bid, (uint32_t)cursor);
 
@@ -736,10 +1083,7 @@ static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 		if (BLOB_DB_SLOT_FLAGS_UNKNOWN(shdr.flags)) {
 			blob_db_sidx_forget(bid);
 		}
-		const size_t base_sz = sizeof(shdr) + sizeof(uint64_t) +
-				       shdr.val_len + sizeof(uint16_t);
-		const size_t a = st.write_align ? st.write_align : 1;
-		const size_t slot_sz = (base_sz + a - 1) & ~(a - 1);
+		const size_t slot_sz = slot_size_of(shdr.flags, shdr.val_len);
 		if (cursor + slot_sz > st.peb_size) {
 			break;
 		}
@@ -801,12 +1145,35 @@ static int format_masters_fresh(void)
 static int store_open_and_validate(bool discard)
 {
 	struct blob_db_store_geom geom;
-	int rc = blob_db_store_open(&geom, discard);
+	int rc;
 
+#if defined(CONFIG_BLOB_DB_KEYS)
+	/* Keying material first: the UBI backend hands the same key to UBI
+	 * at attach. */
+	rc = blob_db_keys_open();
 	if (rc < 0) {
-		LOG_ERR("store open: %d", rc);
 		return rc;
 	}
+#endif
+	rc = blob_db_store_open(&geom, discard);
+	if (rc < 0) {
+		LOG_ERR("store open: %d", rc);
+#if defined(CONFIG_BLOB_DB_KEYS)
+		blob_db_keys_close();
+#endif
+		return rc;
+	}
+
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	/* Fresh at every open: if the master is rolled back and the counter
+	 * resumes at an old ceiling, the salt still keeps the nonces apart.
+	 * Bit 7 of the nonce's byte 0 is the compacted nonces' (§6.2). */
+	rc = blob_db_random(&st.salt, sizeof(st.salt));
+	if (rc < 0) {
+		goto err_close;
+	}
+	st.salt &= ~(uint32_t)0x80;
+#endif
 
 	st.peb_size = geom.peb_size;
 	st.write_align = geom.write_align ? geom.write_align : 1;
@@ -830,8 +1197,7 @@ static int store_open_and_validate(bool discard)
 		rc = -ENOTSUP;
 		goto err_close;
 	}
-	st.rec_size = (uint16_t)ROUND_UP(sizeof(struct blob_db_master_rec),
-					 st.write_align);
+	st.rec_size = (uint16_t)ROUND_UP(BLOB_DB_MASTER_REC_LEN, st.write_align);
 
 	/* Floor as well as ceiling: master_classify() stages a fixed
 	 * BLOB_DB_MASTER_HDR_MAX window, a read must never cross a PEB
@@ -886,7 +1252,7 @@ static int store_open_and_validate(bool discard)
 	return 0;
 
 err_close:
-	blob_db_store_close();
+	store_close();
 	return rc;
 }
 
@@ -955,6 +1321,28 @@ static int mount_impl(void)
 	}
 
 	const bool both_ok = c[0] == MASTER_OK && c[1] == MASTER_OK;
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* Every header a store writes carries the uuid it was formatted with,
+	 * and a format writes both sectors. Two authentic headers of different
+	 * stores means one was put there: which one is the store cannot be
+	 * told, so neither is trusted. */
+	if (both_ok && memcmp(h[0].store_uuid, h[1].store_uuid,
+			      sizeof(h[0].store_uuid)) != 0) {
+		LOG_ERR("masters name different stores; refusing");
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_MASTER, 1);
+		rc = -EIO;
+		goto err_close;
+	}
+	if (c[0] == MASTER_OK || c[1] == MASTER_OK) {
+		memcpy(st.store_uuid, h[c[0] == MASTER_OK ? 0 : 1].store_uuid,
+		       sizeof(st.store_uuid));
+		rc = blob_db_keys_derive(st.store_uuid);
+		if (rc < 0) {
+			goto err_close;
+		}
+	}
+#endif
 
 	/* No writer gives two ok sectors the same rot_gen: either could hold
 	 * the newer state (§3.1). */
@@ -1060,6 +1448,16 @@ static int mount_impl(void)
 		st.next_id = log.rec.next_id_hint;   /* ceiling is authoritative */
 		st.seg_owner = log.rec.seg_owner;
 		st.fuses = log.rec.fuses;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+		/* Resume at the ceiling: nothing at or above it was used. */
+		st.seq_hint = log.rec.seq_hint;
+		st.seq = log.rec.seq_hint;
+		if (st.seq == 0) {
+			LOG_ERR("master record carries no nonce ceiling");
+			rc = -EIO;
+			goto err_close;
+		}
+#endif
 		LOG_INF("master %c rot_gen=%u record %d of %u next_id_hint=%llu%s",
 			'A' + active, st.rot_gen, log.newest, st.log_cap,
 			(unsigned long long)st.next_id, scan_ids ? " (doubt)" : "");
@@ -1164,13 +1562,10 @@ static int mount_impl(void)
 			(uint16_t)(BLOB_DB_ROOT_ID % st.n_buckets);
 		bool formatted = false;
 
-		rc = read_bucket_hdr(root_bid, &formatted);
-		if (rc < 0) {
-			goto err_close;
-		}
 		bool root_live = false;
 
-		if (formatted) {
+		rc = read_bucket_hdr(root_bid, true, &formatted);
+		if (rc == 0 && formatted) {
 			struct bucket_scan sc;
 
 			rc = find_live_slot(root_bid, BLOB_DB_ROOT_ID, &sc,
@@ -1183,11 +1578,23 @@ static int mount_impl(void)
 				LOG_ERR("root bucket %u holds a slot with a flag "
 					"this build does not know; refusing",
 					root_bid);
-			}
-			if (rc < 0 && rc != -ENOENT) {
 				goto err_close;
 			}
 			root_live = (rc == 0);
+			if (rc == -ENOENT) {
+				rc = 0;
+			}
+		}
+		if (rc == -EIO) {
+			/* A root we cannot read is not a root we may rebind:
+			 * that formats its bucket over whatever is in it. Mount,
+			 * and let the root answer -EIO like the rest of that
+			 * bucket. */
+			LOG_ERR("root bucket %u unreadable; root left as it is",
+				root_bid);
+			root_live = true;
+		} else if (rc < 0) {
+			goto err_close;
 		}
 		if (!root_live) {
 			LOG_WRN("root not bound; binding empty root");
@@ -1235,7 +1642,7 @@ static int mount_impl(void)
 
 err_close:
 	blob_db_sidx_disable();
-	blob_db_store_close();
+	store_close();
 	return rc;
 }
 
@@ -1244,7 +1651,7 @@ static int unmount_impl(void)
 	if (!st.mounted) {
 		return 0;
 	}
-	blob_db_store_close();
+	store_close();
 	st.mounted = false;
 	IDX_INVALIDATE();
 	blob_db_sidx_disable();
@@ -1253,19 +1660,6 @@ static int unmount_impl(void)
 }
 
 /* Stage 4 — put / get / update / delete / exists ------------------------ */
-
-static inline size_t slot_size_for(uint16_t val_len)
-{
-	/* Round the on-flash slot size up to the backing device's
-	 * write-block-size so writes always land on aligned boundaries. Any
-	 * padding bytes read back as the erased value (0xff) and don't
-	 * affect the CRC (which is stored at slot_size_for()-2, before the
-	 * padding is added — see append_slot / slot_view_at). */
-	const size_t base = BLOB_DB_SLOT_OVERHEAD + val_len;
-	const size_t a = st.write_align ? st.write_align : 1;
-
-	return (base + a - 1) & ~(a - 1);
-}
 
 static inline off_t bucket_offset(uint16_t bid)
 {
@@ -1277,6 +1671,7 @@ static inline uint16_t id_to_bucket(uint64_t id)
 	return (uint16_t)(id % st.n_buckets);
 }
 
+#if defined(CONFIG_BLOB_DB_DELTA)
 /* CRC16-CCITT(0xFFFF) over slot_hdr + id + payload. */
 static uint16_t slot_crc16(const struct blob_db_slot_hdr *hdr, uint64_t id,
 			    const void *payload, uint16_t val_len)
@@ -1289,6 +1684,7 @@ static uint16_t slot_crc16(const struct blob_db_slot_hdr *hdr, uint64_t id,
 	}
 	return c;
 }
+#endif
 
 static bool bucket_hdr_valid(const uint8_t *buf, uint16_t bid)
 {
@@ -1307,6 +1703,143 @@ static bool bucket_hdr_valid(const uint8_t *buf, uint16_t bid)
 	return true;
 }
 
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+static const struct blob_db_iov *bucket_hdr_iov(const uint8_t *buf,
+						struct blob_db_iov *iov)
+{
+	iov->p = buf;
+	iov->n = offsetof(struct blob_db_bucket_hdr, mac);
+	return iov;
+}
+#endif
+
+/* Whether a header that bucket_hdr_valid() accepted was written by this
+ * store: 0, -EBADMSG, or -EIO from the crypto backend. A header copied from
+ * another bucket names the wrong bucket; one copied from another store, or
+ * forged, fails here. Nothing to check unprotected. The caller raises the
+ * event. */
+static int bucket_hdr_authentic(const uint8_t *buf, uint16_t bid)
+{
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	const struct blob_db_bucket_hdr *bhdr =
+		(const struct blob_db_bucket_hdr *)buf;
+	struct blob_db_iov iov;
+	const int rc = blob_db_meta_verify(bucket_hdr_iov(buf, &iov), 1,
+					   bhdr->mac);
+
+	if (rc == -EBADMSG) {
+		LOG_ERR("bucket %u: header MAC does not verify", bid);
+	}
+	return rc;
+#else
+	ARG_UNUSED(buf);
+	ARG_UNUSED(bid);
+	return 0;
+#endif
+}
+
+/* How a bucket sector presents itself. Only UNFORMATTED may be formatted. */
+enum bucket_class {
+	BUCKET_UNFORMATTED, /* nothing a format could destroy                */
+	BUCKET_OK,          /* a header for this bucket that verifies         */
+	BUCKET_CORRUPT,     /* a header that fails its CRC, over slots        */
+	BUCKET_DISPLACED,   /* a header for another bucket or store, or one
+			     * whose MAC fails, over slots                    */
+	BUCKET_CRYPTO_ERR,  /* the MAC could not be computed                  */
+};
+
+/* What the slot stream needs to judge a header: the header, and the head of
+ * the first slot behind it. */
+#define BUCKET_PEEK_LEN  (BLOB_DB_BUCKET_DATA_OFF + sizeof(struct slot_head))
+
+/* Classify the BUCKET_PEEK_LEN bytes at the start of bucket @p bid.
+ *
+ * A header that cannot be trusted used to mean "unformatted", so one bit flip
+ * in it hid the bucket's blobs as absent and the next write to the bucket
+ * formatted over them. It no longer does: a bucket is unformatted only when
+ * nothing a format would erase is in it --
+ *  - its header is erased (never written, or erased by format);
+ *  - its magic is zeroed: invalidate_buckets() retired it on purpose;
+ *  - or the first slot behind a bad header is erased, which is what a format
+ *    torn inside its header write leaves: the sector was erased just before.
+ * Anything else is a bucket of slots under a header we cannot read, and is
+ * reported rather than discarded.
+ *
+ * A protected store checks the header's MAC when @p mac is set; a valid CRC
+ * over a MAC that fails is tampering, classed with a displaced header. It
+ * does not honour a zeroed magic: anyone can clear bits, so its erase_all
+ * erases buckets instead (invalidate_buckets()). */
+static enum bucket_class bucket_classify(const uint8_t *buf, uint16_t bid,
+					 bool mac)
+{
+	static const uint8_t zero_magic[4];
+	const struct blob_db_bucket_hdr *bhdr =
+		(const struct blob_db_bucket_hdr *)buf;
+	enum bucket_class cls;
+
+	if (all_erased(buf, sizeof(*bhdr))) {
+		return BUCKET_UNFORMATTED;
+	}
+	if (memcmp(bhdr->magic, BUCKET_MAGIC, 4) != 0 ||
+	    bhdr->hdr_crc32 != hdr_crc32(bhdr, sizeof(*bhdr))) {
+		cls = BUCKET_CORRUPT;
+	} else if (bhdr->bucket_id != bid) {
+		cls = BUCKET_DISPLACED;
+	} else if (!mac) {
+		return BUCKET_OK;
+	} else {
+		const int rc = bucket_hdr_authentic(buf, bid);
+
+		if (rc == 0) {
+			return BUCKET_OK;
+		}
+		if (rc != -EBADMSG) {
+			return BUCKET_CRYPTO_ERR;
+		}
+		cls = BUCKET_DISPLACED;
+	}
+
+	if ((!IS_ENABLED(CONFIG_BLOB_DB_PROTECTED) &&
+	     memcmp(bhdr->magic, zero_magic, sizeof(zero_magic)) == 0) ||
+	    all_erased(buf + BLOB_DB_BUCKET_DATA_OFF, sizeof(struct slot_head))) {
+		return BUCKET_UNFORMATTED;
+	}
+	return cls;
+}
+
+/* Turn a classification into what the operations act on: formatted or not,
+ * or -EIO for a bucket whose slots are there but cannot be trusted. That
+ * bucket answers -EIO on every path and is never formatted, unless
+ * CONFIG_BLOB_DB_AUTOFORMAT_ON_CORRUPT asks for the old behaviour, where it
+ * reads as empty and the next write to it formats over it. */
+static int bucket_check(const uint8_t *buf, uint16_t bid, bool mac,
+			bool *formatted)
+{
+	const enum bucket_class cls = bucket_classify(buf, bid, mac);
+
+	*formatted = (cls == BUCKET_OK);
+	if (cls == BUCKET_OK || cls == BUCKET_UNFORMATTED) {
+		return 0;
+	}
+	if (cls == BUCKET_CRYPTO_ERR) {
+		return -EIO;
+	}
+	blob_db_event(cls == BUCKET_CORRUPT ? BLOB_DB_EVENT_CORRUPT
+					    : BLOB_DB_EVENT_TAMPERED,
+		      BLOB_DB_EVENT_BUCKET, bid);
+	if (IS_ENABLED(CONFIG_BLOB_DB_AUTOFORMAT_ON_CORRUPT)) {
+		LOG_WRN("bucket %u header %s; treating it as unformatted per "
+			"CONFIG_BLOB_DB_AUTOFORMAT_ON_CORRUPT", bid,
+			cls == BUCKET_CORRUPT ? "corrupt" : "displaced");
+		return 0;
+	}
+	LOG_ERR("bucket %u header %s over programmed slots; refusing the "
+		"bucket (-EIO)", bid,
+		cls == BUCKET_CORRUPT ? "corrupt" : "displaced");
+	return -EIO;
+}
+
+
 /* A slot of a resident bucket image, as sized by its header. */
 struct slot_view {
 	uint64_t id;
@@ -1323,7 +1856,7 @@ struct slot_view {
 static bool slot_walk_at(const uint8_t *buf, off_t off, struct slot_view *out,
 			 bool *intact)
 {
-	if (off + BLOB_DB_SLOT_OVERHEAD > (off_t)st.peb_size) {
+	if (off + BLOB_DB_SLOT_MIN_OVERHEAD > (off_t)st.peb_size) {
 		return false;
 	}
 	const struct blob_db_slot_hdr *shdr =
@@ -1347,7 +1880,7 @@ static bool slot_walk_at(const uint8_t *buf, off_t off, struct slot_view *out,
 	if (shdr->val_len > CONFIG_BLOB_DB_MAX_PAYLOAD_LEN) {
 		return false;
 	}
-	const size_t ssz = slot_size_for(shdr->val_len);
+	const size_t ssz = slot_size_of(shdr->flags, shdr->val_len);
 
 	if (off + ssz > (off_t)st.peb_size) {
 		return false;
@@ -1355,12 +1888,11 @@ static bool slot_walk_at(const uint8_t *buf, off_t off, struct slot_view *out,
 
 	uint64_t id;
 	memcpy(&id, buf + off + sizeof(*shdr), sizeof(id));
-	const uint8_t *payload = buf + off + sizeof(*shdr) + sizeof(id);
 	uint16_t stored;
-	const size_t crc_off = sizeof(*shdr) + sizeof(id) + shdr->val_len;
+	const size_t crc_off = slot_crc_off(shdr->flags, shdr->val_len);
 
 	memcpy(&stored, buf + off + crc_off, sizeof(stored));
-	*intact = slot_crc16(shdr, id, payload, shdr->val_len) == stored;
+	*intact = crc16_ccitt(0xffff, buf + off, crc_off) == stored;
 
 	out->id         = id;
 	out->flags      = shdr->flags;
@@ -1393,7 +1925,7 @@ static bool slot_foreign_head(const struct blob_db_slot_hdr *hdr, off_t off)
  * stopped, is foreign: see slot_foreign_head(). */
 static bool slot_foreign_at(const uint8_t *buf, off_t off)
 {
-	if (off + BLOB_DB_SLOT_OVERHEAD > (off_t)st.peb_size) {
+	if (off + BLOB_DB_SLOT_MIN_OVERHEAD > (off_t)st.peb_size) {
 		return false;
 	}
 
@@ -1404,13 +1936,13 @@ static bool slot_foreign_at(const uint8_t *buf, off_t off)
 		return false;
 	}
 
-	uint64_t id;
+	/* A foreign slot is sized as appended: its flags are not ours to read
+	 * (slot_foreign_head()). */
+	const size_t crc_off = slot_crc_off(0, shdr->val_len);
 	uint16_t stored;
-	const uint8_t *payload = buf + off + sizeof(*shdr) + sizeof(id);
 
-	memcpy(&id, buf + off + sizeof(*shdr), sizeof(id));
-	memcpy(&stored, payload + shdr->val_len, sizeof(stored));
-	return slot_crc16(shdr, id, payload, shdr->val_len) == stored;
+	memcpy(&stored, buf + off + crc_off, sizeof(stored));
+	return crc16_ccitt(0xffff, buf + off, crc_off) == stored;
 }
 
 /* Whether the log of a resident bucket image ends at a foreign slot. */
@@ -1459,6 +1991,156 @@ static int read_bucket(uint16_t bid, uint8_t *buf)
 	return blob_db_store_read(bucket_offset(bid), buf, st.peb_size);
 }
 
+/* Slot protection ---------------------------------------------------------
+ *
+ *   AUTH  tag = CMAC_T(K_slot, slot_head || payload)
+ *   AEAD  CCM_T(K_slot, nonce, AAD = every clear byte before the ciphertext
+ *         -- slot_head, a stored nonce, a segment's clear prefix -- payload)
+ *
+ * The CRC is computed after the tag, over everything before it. -EACCES from
+ * these means "does not authenticate"; the caller reports tampering.
+ */
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+/* Verify, and in AEAD decrypt, the slot whose head is @p head and whose
+ * remaining bytes -- [nonce] || payload || tag -- are at @p body.
+ *
+ * @p cnonce is a COMPACTED slot's derived nonce, NULL where there is none.
+ * The payload, in the clear, goes to @p out, which may be @p body itself or
+ * lie before it, or NULL to verify only. Returns 0, -EACCES, or -EIO. */
+static int slot_open(const struct slot_head *head, const uint8_t *body,
+		     const uint8_t *cnonce, uint8_t *out)
+{
+	const uint16_t len = head->hdr.val_len;
+	int rc;
+
+#if defined(CONFIG_BLOB_DB_PROTECT_AUTH)
+	ARG_UNUSED(cnonce);
+
+	const struct blob_db_iov iov[] = {
+		{ head, sizeof(*head) }, { body, len },
+	};
+
+	rc = blob_db_slot_mac_verify(iov, ARRAY_SIZE(iov), body + len);
+	if (rc == 0 && out != NULL && out != body && len > 0) {
+		memmove(out, body, len);
+	}
+#else
+	const uint8_t flags = head->hdr.flags;
+	const size_t nlen = slot_nonce_len(flags);
+	const size_t clear = slot_clear_len(flags, len);
+	const uint8_t *nonce = nlen ? body : cnonce;
+	uint8_t clear_copy[16];
+
+	BUILD_ASSERT(sizeof(clear_copy) >= sizeof(struct blob_db_seg_hdr),
+		     "clear prefix staging too small");
+
+	if (nonce == NULL) {
+		return -EACCES;
+	}
+	memcpy(clear_copy, body + nlen, clear);
+
+	const struct blob_db_iov aad[] = {
+		{ head, sizeof(*head) }, { body, nlen + clear },
+	};
+
+	rc = blob_db_slot_open(nonce, aad, ARRAY_SIZE(aad), body + nlen + clear,
+			       out != NULL ? out + clear : NULL, len - clear,
+			       body + nlen + len);
+	if (rc == 0 && out != NULL) {
+		memcpy(out, clear_copy, clear);
+	}
+#endif
+	return rc == -EBADMSG ? -EACCES : rc;
+}
+
+/* slot_open() for the slot at @p off of bucket @p bid, whose CRC has been
+ * checked. A compacted AEAD slot costs one small read of its bucket header's
+ * nonce base; a forged base only makes the tag fail. */
+static int slot_open_at(uint16_t bid, off_t off, const struct slot_head *head,
+			const uint8_t *body, uint8_t *out)
+{
+	const uint8_t *cnonce = NULL;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	uint8_t nonce[BLOB_DB_NONCE_LEN];
+
+	if (head->hdr.flags & BLOB_DB_SLOT_F_COMPACTED) {
+		uint8_t cbase[sizeof(((struct blob_db_bucket_hdr *)0)->cbase)];
+		const int rc = blob_db_store_read(
+			bucket_offset(bid) +
+				offsetof(struct blob_db_bucket_hdr, cbase),
+			cbase, sizeof(cbase));
+
+		if (rc < 0) {
+			return rc;
+		}
+		if (compacted_nonce(cbase, off, nonce)) {
+			cnonce = nonce;
+		}
+	}
+#else
+	ARG_UNUSED(bid);
+	ARG_UNUSED(off);
+#endif
+	return slot_open(head, body, cnonce, out);
+}
+#endif /* CONFIG_BLOB_DB_PROTECTED */
+
+/* Finish the slot assembled at @p s -- head, any stored nonce, and the
+ * payload in the clear at its place -- by sealing it in place and writing its
+ * tag and CRC. @p cnonce is a COMPACTED slot's derived nonce. */
+static int slot_seal(uint8_t *s, const uint8_t *cnonce)
+{
+	const struct slot_head *head = (const struct slot_head *)s;
+	const uint8_t flags = head->hdr.flags;
+	const uint16_t len = head->hdr.val_len;
+	const size_t crc_off = slot_crc_off(flags, len);
+
+#if defined(CONFIG_BLOB_DB_PROTECT_AUTH)
+	ARG_UNUSED(cnonce);
+
+	const struct blob_db_iov iov = { s, sizeof(*head) + len };
+	int rc = blob_db_slot_mac(&iov, 1, s + sizeof(*head) + len);
+
+	if (rc < 0) {
+		return rc;
+	}
+#elif defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	const size_t nlen = slot_nonce_len(flags);
+	const size_t clear = slot_clear_len(flags, len);
+	const size_t po = sizeof(*head) + nlen;
+	const struct blob_db_iov aad = { s, po + clear };
+	int rc = blob_db_slot_seal(nlen ? s + sizeof(*head) : cnonce, &aad, 1,
+				   s + po + clear, len - clear, s + po + len);
+
+	if (rc < 0) {
+		return rc;
+	}
+#else
+	ARG_UNUSED(cnonce);
+#endif
+	const uint16_t crc = crc16_ccitt(0xffff, s, crc_off);
+
+	memcpy(s + crc_off, &crc, sizeof(crc));
+	return 0;
+}
+
+/* A slot whose CRC verifies and whose tag does not was written by someone
+ * else: report it. Unlike a CRC failure it gets no fallback to an older slot,
+ * which would let whoever wrote it choose which version the reader gets. */
+static void slot_tampered(uint16_t bid, off_t off)
+{
+	LOG_ERR("bucket %u: slot at %ld does not authenticate", bid, (long)off);
+	blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_SLOT,
+		      ((uint32_t)bid << 16) | ((uint32_t)off & 0xffff));
+}
+
+static void slot_corrupt(uint16_t bid, off_t off)
+{
+	blob_db_event(BLOB_DB_EVENT_CORRUPT, BLOB_DB_EVENT_SLOT,
+		      ((uint32_t)bid << 16) | ((uint32_t)off & 0xffff));
+}
+
 static int format_bucket(uint16_t bid)
 {
 	struct blob_db_bucket_hdr bhdr = {
@@ -1466,12 +2148,24 @@ static int format_bucket(uint16_t bid)
 		.reserved  = 0,
 		.gen       = 1,
 	};
+	int rc;
+
 	memcpy(bhdr.magic, BUCKET_MAGIC, 4);
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* No compacted slots yet: cbase 0. */
+	struct blob_db_iov iov;
+
+	rc = blob_db_meta_mac(bucket_hdr_iov((const uint8_t *)&bhdr, &iov), 1,
+			      bhdr.mac);
+	if (rc < 0) {
+		blob_db_sidx_forget(bid);
+		return rc;
+	}
+#endif
 	bhdr.hdr_crc32 = hdr_crc32(&bhdr, sizeof(bhdr));
 
 	IO_CAUSE(bucket_formats);
-	const int rc = blob_db_store_replace(bucket_offset(bid), &bhdr,
-					     sizeof(bhdr));
+	rc = blob_db_store_replace(bucket_offset(bid), &bhdr, sizeof(bhdr));
 	if (rc < 0) {
 		LOG_ERR("bucket %u format: %d", bid, rc);
 		blob_db_sidx_forget(bid);
@@ -1495,25 +2189,51 @@ static int format_bucket(uint16_t bid)
  * diagnostics and maintenance, not the hot path (contract D5).
  */
 
-static int read_bucket_hdr(uint16_t bid, bool *valid)
+/* Whether bucket @p bid is formatted, or -EIO when its header cannot be
+ * trusted (bucket_check()).
+ *
+ * @p mac asks a protected store to check the header's MAC as well. Writers
+ * and the mount ask, before they append or format. A read that finds its slot
+ * does not need it: the slot's own tag covers its id and store, and a forged
+ * cbase only makes a compacted slot's tag fail. A read about to answer
+ * -ENOENT does need it, and asks through absent_or_eio(). */
+static int read_bucket_hdr(uint16_t bid, bool mac, bool *valid)
 {
 	uint32_t known;
 
 	/* The index holds a cursor only for a bucket whose header it has seen
-	 * valid, and forgets it whenever the bucket is rewritten. */
-	if (blob_db_sidx_cursor(bid, &known)) {
+	 * valid, and forgets it whenever the bucket is rewritten. It does not
+	 * remember having checked a MAC. */
+	if ((!mac || !IS_ENABLED(CONFIG_BLOB_DB_PROTECTED)) &&
+	    blob_db_sidx_cursor(bid, &known)) {
 		*valid = true;
 		return 0;
 	}
 
-	struct blob_db_bucket_hdr bhdr;
-	int rc = blob_db_store_read(bucket_offset(bid), &bhdr, sizeof(bhdr));
+	uint8_t __aligned(4) peek[BUCKET_PEEK_LEN];
+	int rc = blob_db_store_read(bucket_offset(bid), peek, sizeof(peek));
 
 	if (rc < 0) {
 		return rc;
 	}
-	*valid = bucket_hdr_valid((const uint8_t *)&bhdr, bid);
-	return 0;
+	return bucket_check(peek, bid, mac, valid);
+}
+
+/* The -ENOENT a read is about to return, once the bucket has shown it is
+ * this store's: a displaced or forged bucket answers -EIO, never "absent". */
+static int absent_or_eio(uint16_t bid)
+{
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	bool formatted;
+	const int rc = read_bucket_hdr(bid, true, &formatted);
+
+	if (rc < 0) {
+		return rc;
+	}
+#else
+	ARG_UNUSED(bid);
+#endif
+	return -ENOENT;
 }
 
 /* The CRC check of slot_verify(), streamed in small reads: for a slot the
@@ -1525,13 +2245,12 @@ static int slot_crc_ok_on_flash(uint16_t bid, off_t off,
 {
 	uint8_t chunk[64];
 	off_t at = bucket_offset(bid) + off + (off_t)sizeof(*sh);
-	size_t left = sh->hdr.val_len;
-	uint16_t c = crc16_ccitt(0xffff, (const uint8_t *)&sh->hdr,
-				 sizeof(sh->hdr));
+	/* Sized as appended: the flags are not this build's (slot_foreign_at()). */
+	size_t left = slot_crc_off(0, sh->hdr.val_len) - sizeof(*sh);
+	uint16_t c = crc16_ccitt(0xffff, (const uint8_t *)sh, sizeof(*sh));
 	uint16_t stored;
 	int rc;
 
-	c = crc16_ccitt(c, (const uint8_t *)&sh->id, sizeof(sh->id));
 	while (left > 0) {
 		const size_t n = MIN(left, sizeof(chunk));
 
@@ -1587,7 +2306,7 @@ static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 	out->foreign = false;
 
 	for (;;) {
-		if (cursor + (off_t)BLOB_DB_SLOT_OVERHEAD > (off_t)st.peb_size) {
+		if (cursor + (off_t)BLOB_DB_SLOT_MIN_OVERHEAD > (off_t)st.peb_size) {
 			break;
 		}
 
@@ -1636,7 +2355,7 @@ static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 			break;
 		}
 
-		const size_t ssz = slot_size_for(sh.hdr.val_len);
+		const size_t ssz = slot_size_of(sh.hdr.flags, sh.hdr.val_len);
 
 		if (cursor + (off_t)ssz > (off_t)st.peb_size) {
 			out->tail_torn = true;
@@ -1653,46 +2372,61 @@ static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 	return 0;
 }
 
-/* Read the target slot's payload into `dst` and check its CRC.
+/* Read the target slot's payload into `dst` and check its CRC, then, in a
+ * protected store, its tag.
  *
  * The CRC is computed over the header and id bytes exactly as they were read
  * from flash — not over a reconstruction — so a slot written by a version that
- * used a currently-reserved field still verifies against its own bytes.
+ * used a currently-reserved field still verifies against its own bytes. A
+ * protected store reads everything after the head -- [nonce] || payload ||
+ * tag || crc -- in one transaction and decrypts into `dst`, a sector buffer,
+ * never into the caller's buffer, so a slot that fails leaves nothing behind
+ * that a caller could take for data.
  *
- * -EBADMSG means the slot is torn or rotten; every other negative value is an
- * I/O error.
+ * -EBADMSG means the slot is torn or rotten; -EACCES that its CRC verifies
+ * and its tag does not; every other negative value is an I/O error.
  */
 static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst)
 {
 	const off_t poff = bucket_offset(bid) + sc->target_off +
 			   (off_t)sizeof(struct slot_head);
 	const uint16_t val_len = sc->target.hdr.val_len;
+	const size_t body = slot_crc_off(sc->target.hdr.flags, val_len) -
+			    sizeof(struct slot_head);
+	uint8_t *const d = dst;
 	uint16_t stored;
 	int rc;
 
-#if CONFIG_BLOB_DB_READ_WINDOW > 0
+#if CONFIG_BLOB_DB_READ_WINDOW > 0 || defined(CONFIG_BLOB_DB_PROTECTED)
 	/* Every caller stages into a sector buffer, so the CRC fits behind. */
-	rc = blob_db_store_read(poff, dst, (size_t)val_len + sizeof(stored));
+	rc = blob_db_store_read(poff, d, body + sizeof(stored));
 	if (rc < 0) {
 		return rc;
 	}
-	memcpy(&stored, (uint8_t *)dst + val_len, sizeof(stored));
+	memcpy(&stored, d + body, sizeof(stored));
 #else
-	if (val_len > 0) {
-		rc = blob_db_store_read(poff, dst, val_len);
+	if (body > 0) {
+		rc = blob_db_store_read(poff, d, body);
 		if (rc < 0) {
 			return rc;
 		}
 	}
-	rc = blob_db_store_read(poff + val_len, &stored, sizeof(stored));
+	rc = blob_db_store_read(poff + body, &stored, sizeof(stored));
 	if (rc < 0) {
 		return rc;
 	}
 #endif
-	if (slot_crc16(&sc->target.hdr, sc->target.id, dst, val_len) != stored) {
+	uint16_t crc = crc16_ccitt(0xffff, (const uint8_t *)&sc->target,
+				   sizeof(sc->target));
+
+	if (crc16_ccitt(crc, d, body) != stored) {
 		return -EBADMSG;
 	}
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	return slot_open_at(bid, sc->target_off, &sc->target, d, d);
+#else
 	return 0;
+#endif
 }
 
 /* The walk behind find_live_slot(). With @p learn, an answer taken from the
@@ -1724,8 +2458,13 @@ static int walk_live_slot(uint16_t bid, uint64_t id, struct bucket_scan *sc,
 
 		rc = slot_verify(bid, sc, dst);
 		if (rc == -EBADMSG) {
+			slot_corrupt(bid, sc->target_off);
 			limit = sc->target_off;
 			continue;
+		}
+		if (rc == -EACCES) {
+			slot_tampered(bid, sc->target_off);
+			return -EIO;
 		}
 		if (rc < 0) {
 			return rc;
@@ -1899,7 +2638,7 @@ static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 {
 	const size_t n = MIN((size_t)CONFIG_BLOB_DB_READ_WINDOW, st.peb_size - off);
 
-	if (n < sizeof(*sh) || off + BLOB_DB_SLOT_OVERHEAD > limit) {
+	if (n < sizeof(*sh) || off + BLOB_DB_SLOT_MIN_OVERHEAD > limit) {
 		return -EAGAIN;
 	}
 	int rc = blob_db_store_read(bucket_offset(bid) + off, g_win, n);
@@ -1912,10 +2651,12 @@ static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 	    !(sh->hdr.flags & BLOB_DB_SLOT_F_SEALED) ||
 	    BLOB_DB_SLOT_FLAGS_UNKNOWN(sh->hdr.flags) ||
 	    sh->hdr.val_len > CONFIG_BLOB_DB_MAX_PAYLOAD_LEN ||
-	    off + slot_size_for(sh->hdr.val_len) > limit) {
+	    off + slot_size_of(sh->hdr.flags, sh->hdr.val_len) > limit) {
 		return -EAGAIN;
 	}
-	const size_t need = (size_t)sh->hdr.val_len + sizeof(uint16_t);
+	const size_t body = slot_crc_off(sh->hdr.flags, sh->hdr.val_len) -
+			    sizeof(*sh);
+	const size_t need = body + sizeof(uint16_t);
 	const size_t have = n - sizeof(*sh);
 
 	if (need <= have) {
@@ -1929,11 +2670,17 @@ static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 	}
 	uint16_t stored;
 
-	memcpy(&stored, out + sh->hdr.val_len, sizeof(stored));
-	if (slot_crc16(&sh->hdr, sh->id, out, sh->hdr.val_len) != stored) {
+	memcpy(&stored, out + body, sizeof(stored));
+	if (crc16_ccitt(crc16_ccitt(0xffff, (const uint8_t *)sh, sizeof(*sh)),
+			out, body) != stored) {
 		return -EAGAIN;
 	}
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* -EACCES: intact and not authentic, which no fallback answers. */
+	return slot_open_at(bid, off, sh, out, out);
+#else
 	return 0;
+#endif
 }
 #endif
 
@@ -1958,6 +2705,10 @@ static int find_indexed_slot(uint16_t bid, uint64_t id,
 	if (rc == -EAGAIN) {
 		goto stale;
 	}
+	if (rc == -EACCES) {
+		slot_tampered(bid, off);
+		return -EIO;
+	}
 	if (rc < 0) {
 		return rc;
 	}
@@ -1968,7 +2719,7 @@ static int find_indexed_slot(uint16_t bid, uint64_t id,
 	sc->tail_torn = false;
 	return (sh.hdr.flags & BLOB_DB_SLOT_F_TOMBSTONE) ? -ENOENT : 0;
 #endif
-	if (off + BLOB_DB_SLOT_OVERHEAD > cursor) {
+	if (off + BLOB_DB_SLOT_MIN_OVERHEAD > cursor) {
 		goto stale;
 	}
 	rc = blob_db_store_read(bucket_offset(bid) + off, &sh, sizeof(sh));
@@ -1979,7 +2730,7 @@ static int find_indexed_slot(uint16_t bid, uint64_t id,
 	    !(sh.hdr.flags & BLOB_DB_SLOT_F_SEALED) ||
 	    BLOB_DB_SLOT_FLAGS_UNKNOWN(sh.hdr.flags) ||
 	    sh.hdr.val_len > CONFIG_BLOB_DB_MAX_PAYLOAD_LEN ||
-	    off + slot_size_for(sh.hdr.val_len) > cursor) {
+	    off + slot_size_of(sh.hdr.flags, sh.hdr.val_len) > cursor) {
 		goto stale;
 	}
 
@@ -1993,6 +2744,10 @@ static int find_indexed_slot(uint16_t bid, uint64_t id,
 	rc = slot_verify(bid, sc, dst);
 	if (rc == -EBADMSG) {
 		return -EAGAIN;   /* rotten: the walk falls back past it */
+	}
+	if (rc == -EACCES) {
+		slot_tampered(bid, off);
+		return -EIO;
 	}
 	if (rc < 0) {
 		return rc;
@@ -2332,16 +3087,31 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 	IDX_INVALIDATE();
 
 	uint8_t *buf = g_slot_buf;
+	const uint8_t flags = BLOB_DB_SLOT_F_SEALED | extra_flags;
 
 	struct blob_db_slot_hdr *shdr = (struct blob_db_slot_hdr *)buf;
 
-	shdr->flags    = BLOB_DB_SLOT_F_SEALED | extra_flags;
+	shdr->flags    = flags;
 	shdr->reserved = 0;
 	shdr->val_len  = val_len;
 
 	memcpy(buf + sizeof(*shdr), &id, sizeof(id));
 
-	uint8_t *pl = buf + sizeof(*shdr) + sizeof(id);
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	/* The nonce is taken before anything is written: a counter value is
+	 * never used twice, even for an append that then fails (§6.2). */
+	{
+		uint64_t seq;
+		const int src = seq_take(&seq);
+
+		if (src < 0) {
+			return src;
+		}
+		nonce_make(buf + sizeof(struct slot_head), st.salt, seq);
+	}
+#endif
+
+	uint8_t *pl = buf + slot_payload_off(flags);
 
 	if (hdr_len > 0) {
 		memcpy(pl, hdr, hdr_len);
@@ -2350,15 +3120,16 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 		memcpy(pl + hdr_len, payload, (size_t)val_len - hdr_len);
 	}
 
-	/* CRC over the assembled bytes, so the scatter and contiguous forms
-	 * produce identical slots. */
-	uint16_t crc = slot_crc16(shdr, id, pl, val_len);
-	const size_t crc_off = sizeof(*shdr) + sizeof(id) + val_len;
+	/* Tag and CRC over the assembled bytes, so the scatter and contiguous
+	 * forms produce identical slots. */
+	int rc = slot_seal(buf, NULL);
 
-	memcpy(buf + crc_off, &crc, sizeof(crc));
+	if (rc < 0) {
+		return rc;
+	}
 
-	const size_t total = slot_size_for(val_len);
-	const size_t base = BLOB_DB_SLOT_OVERHEAD + val_len;
+	const size_t total = slot_size_of(flags, val_len);
+	const size_t base = slot_crc_off(flags, val_len) + sizeof(uint16_t);
 
 	if (total > base) {
 		memset(buf + base, 0xff, total - base);
@@ -2368,8 +3139,7 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 		st.max_appended = id;
 	}
 
-	int rc = blob_db_store_write(bucket_offset(bid) + write_cursor,
-				     buf, total);
+	rc = blob_db_store_write(bucket_offset(bid) + write_cursor, buf, total);
 
 	/* The one place a slot is added, so the one place the slot index has
 	 * to follow. A failed write may have left a torn slot the walk will
@@ -2409,19 +3179,58 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
  * full value can be longer than the delta it replaces, and a chain's base
  * sits behind it, where the in-place rewrite has already written.
  *
- * Returns the new image's length, or 0 when a live delta does not resolve:
- * the caller then leaves the bucket alone. */
-static size_t build_compacted_image(const uint8_t *src, uint8_t *buf,
-				    uint16_t bid, off_t *stop)
+ * In a protected store a tombstone is dropped only if it authenticates, and
+ * in AEAD every slot kept is opened and resealed at its new offset,
+ * COMPACTED, under the nonce base @p cbase the new header carries (§6.2). A
+ * slot that does not open is copied as it is, so reads of it keep answering
+ * -EIO: compaction never decides what tampered data means.
+ *
+ * Returns the new image's length, or a negative errno: -EIO when a live
+ * delta does not resolve, and the caller then leaves the bucket alone. */
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+/* slot_open() for the slot at @p off of a resident image whose header's
+ * nonce base is @p cbase. */
+static int resident_open(const uint8_t *img, off_t off, const uint8_t *cbase,
+			 uint8_t *out)
+{
+	const struct slot_head *head = (const struct slot_head *)(img + off);
+	const uint8_t *cnonce = NULL;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	uint8_t nonce[BLOB_DB_NONCE_LEN];
+
+	if ((head->hdr.flags & BLOB_DB_SLOT_F_COMPACTED) &&
+	    compacted_nonce(cbase, off, nonce)) {
+		cnonce = nonce;
+	}
+#else
+	ARG_UNUSED(cbase);
+#endif
+	return slot_open(head, img + off + sizeof(*head), cnonce, out);
+}
+#endif
+
+static int build_compacted_image(const uint8_t *src, uint8_t *buf,
+				 uint16_t bid, off_t *stop,
+				 const uint8_t *cbase)
 {
 	struct blob_db_bucket_hdr *bhdr = (struct blob_db_bucket_hdr *)buf;
 
 	/* The header is rewritten in place, so take the old generation first. */
 	const uint32_t old_gen = ((const struct blob_db_bucket_hdr *)src)->gen;
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* And the nonce base the old image's compacted slots open under. */
+	uint8_t old_cbase[sizeof(bhdr->cbase)];
+
+	memcpy(old_cbase, ((const struct blob_db_bucket_hdr *)src)->cbase,
+	       sizeof(old_cbase));
+#else
+	ARG_UNUSED(cbase);
+#endif
 
 	off_t new_cursor = BLOB_DB_BUCKET_DATA_OFF;
 	off_t cursor     = BLOB_DB_BUCKET_DATA_OFF;
 
+	*stop = cursor;
 	for (;;) {
 		struct slot_view sv;
 		bool intact;
@@ -2430,8 +3239,68 @@ static size_t build_compacted_image(const uint8_t *src, uint8_t *buf,
 			break;
 		}
 
-		if (intact && !(sv.flags & BLOB_DB_SLOT_F_TOMBSTONE) &&
-		    !slot_superseded(src, cursor, &sv)) {
+		bool keep = intact && !slot_superseded(src, cursor, &sv);
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+		if (keep && (sv.flags & BLOB_DB_SLOT_F_TOMBSTONE)) {
+			/* Dropped only if it is ours: a forged tombstone
+			 * stays, and keeps answering -EIO. */
+			const int rc = resident_open(src, cursor, old_cbase,
+						     NULL);
+
+			if (rc == 0) {
+				keep = false;
+			} else if (rc != -EACCES) {
+				return rc;
+			}
+		}
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+		else if (keep) {
+			/* Open into the slot staging buffer, free outside an
+			 * append, then seal there under the slot's new nonce
+			 * and move it in: the compacted slot is never longer
+			 * than the one it replaces, so it lands on bytes the
+			 * walk has passed. */
+			uint8_t *d = g_slot_buf;
+			const uint8_t flags = sv.flags | BLOB_DB_SLOT_F_COMPACTED;
+			int rc;
+
+			memcpy(d, src + cursor, sizeof(struct slot_head));
+			d[0] = flags;
+			rc = resident_open(src, cursor, old_cbase,
+					   d + sizeof(struct slot_head));
+			if (rc == 0) {
+				uint8_t nonce[BLOB_DB_NONCE_LEN];
+				const size_t size = slot_size_of(flags,
+								 sv.val_len);
+				const size_t base =
+					slot_crc_off(flags, sv.val_len) +
+					sizeof(uint16_t);
+
+				if (!compacted_nonce(cbase, new_cursor, nonce)) {
+					return -EINVAL;
+				}
+				rc = slot_seal(d, nonce);
+				if (rc < 0) {
+					return rc;
+				}
+				memset(d + base, 0xff, size - base);
+				memcpy(buf + new_cursor, d, size);
+				new_cursor += size;
+				cursor += sv.total_size;
+				continue;
+			}
+			if (rc != -EACCES) {
+				return rc;
+			}
+		}
+#endif
+#else
+		if (sv.flags & BLOB_DB_SLOT_F_TOMBSTONE) {
+			keep = false;
+		}
+#endif
+		if (keep) {
 #if defined(CONFIG_BLOB_DB_DELTA)
 			if (sv.flags & BLOB_DB_SLOT_F_DELTA) {
 				/* Write the value the chain describes as one
@@ -2470,7 +3339,7 @@ static size_t build_compacted_image(const uint8_t *src, uint8_t *buf,
 					LOG_ERR("compact bid=%u: delta chain of id %llu "
 						"does not resolve; not compacting", bid,
 						(unsigned long long)sv.id);
-					return 0;
+					return -EIO;
 				}
 				cursor += sv.total_size;
 				continue;
@@ -2490,10 +3359,27 @@ static size_t build_compacted_image(const uint8_t *src, uint8_t *buf,
 	bhdr->bucket_id = bid;
 	bhdr->reserved  = 0;
 	bhdr->gen       = old_gen + 1;
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	if (cbase != NULL) {
+		memcpy(bhdr->cbase, cbase, sizeof(bhdr->cbase));
+	} else {
+		memset(bhdr->cbase, 0, sizeof(bhdr->cbase));
+	}
+	bhdr->reserved1 = 0;
+	{
+		struct blob_db_iov iov;
+		const int rc = blob_db_meta_mac(
+			bucket_hdr_iov(buf, &iov), 1, bhdr->mac);
+
+		if (rc < 0) {
+			return rc;
+		}
+	}
+#endif
 	bhdr->hdr_crc32 = hdr_crc32(bhdr, sizeof(*bhdr));
 
 	*stop = cursor;
-	return (size_t)new_cursor;
+	return (int)new_cursor;
 }
 
 /* Whether compaction may drop everything in old_buf from @p stop, where its
@@ -2555,6 +3441,24 @@ static int scratch_seal_write(off_t scratch_off, const uint8_t *image,
 	memcpy(seal->magic, SCRATCH_MAGIC, 4);
 	seal->image_len   = (uint32_t)image_len;
 	seal->image_crc32 = crc32_ieee(image, image_len);
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	const struct blob_db_bucket_hdr *bhdr =
+		(const struct blob_db_bucket_hdr *)image;
+
+	seal->bucket_id = bhdr->bucket_id;
+	seal->reserved  = 0;
+	seal->image_gen = bhdr->gen;
+
+	const struct blob_db_iov iov[] = {
+		{ seal, offsetof(struct blob_db_scratch_seal, mac) },
+		{ image, image_len },
+	};
+	int rc = blob_db_meta_mac(iov, ARRAY_SIZE(iov), seal->mac);
+
+	if (rc < 0) {
+		return rc;
+	}
+#endif
 	seal->seal_crc32  = hdr_crc32(seal, sizeof(*seal));
 
 	return blob_db_store_write(scratch_off + scratch_seal_off(), buf,
@@ -2582,6 +3486,26 @@ static bool scratch_seal_valid(const uint8_t *image, size_t *image_len)
 	if (seal.image_crc32 != crc32_ieee(image, seal.image_len)) {
 		return false;
 	}
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	/* The one place a MAC spans a bucket, checked once per recovery and
+	 * never on a read. A seal whose CRC verifies over a MAC that does not
+	 * was not written by this store, and the bucket is left alone. */
+	const struct blob_db_bucket_hdr *bhdr =
+		(const struct blob_db_bucket_hdr *)image;
+	const struct blob_db_iov iov[] = {
+		{ &seal, offsetof(struct blob_db_scratch_seal, mac) },
+		{ image, seal.image_len },
+	};
+
+	if (seal.bucket_id != bhdr->bucket_id || seal.image_gen != bhdr->gen ||
+	    blob_db_meta_verify(iov, ARRAY_SIZE(iov), seal.mac) != 0) {
+		LOG_ERR("recover: scratch seal for bucket %u does not "
+			"authenticate", seal.bucket_id);
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_BUCKET,
+			      seal.bucket_id);
+		return false;
+	}
+#endif
 	*image_len = seal.image_len;
 	return true;
 }
@@ -2679,6 +3603,30 @@ static int compact_bucket(uint16_t bid)
 		LOG_WRN("compact: bucket %u not formatted; nothing to do", bid);
 		return -EINVAL;
 	}
+	/* Compaction rewrites the header under a fresh MAC: it must not lend
+	 * one to a header it cannot trust. */
+	rc = bucket_hdr_authentic(g_bbuf, bid);
+	if (rc == -EBADMSG) {
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_BUCKET, bid);
+		return -EIO;
+	}
+	if (rc < 0) {
+		return rc;
+	}
+
+	const uint8_t *cbase = NULL;
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+	/* A fresh nonce base for the slots this compaction reseals (§6.2).
+	 * Without entropy nothing is written. */
+	uint8_t new_cbase[BLOB_DB_NONCE_LEN];
+
+	rc = blob_db_random(new_cbase, sizeof(new_cbase));
+	if (rc < 0) {
+		return rc;
+	}
+	new_cbase[0] |= 0x80;
+	cbase = new_cbase;
+#endif
 
 	off_t stop;
 #if defined(CONFIG_BLOB_DB_DELTA)
@@ -2687,11 +3635,12 @@ static int compact_bucket(uint16_t bid)
 #else
 	const uint8_t *src = g_bbuf;
 #endif
-	const size_t new_len = build_compacted_image(src, g_bbuf, bid, &stop);
+	const int built = build_compacted_image(src, g_bbuf, bid, &stop, cbase);
 
-	if (new_len == 0) {
-		return -EIO;
+	if (built < 0) {
+		return built;
 	}
+	const size_t new_len = (size_t)built;
 
 	/* Reads only from stop on, which the in-place rewrite left alone. */
 	rc = compaction_may_drop_tail(bid, src, stop);
@@ -2771,6 +3720,14 @@ static int scratch_sealed_bucket(size_t *image_len)
 		LOG_WRN("recover: sealed scratch names bucket %u, not one of "
 			"%u; left as-is", bid, st.n_buckets);
 		return -1;
+	}
+	rc = bucket_hdr_authentic(g_bbuf, bid);
+	if (rc == -EBADMSG) {
+		blob_db_event(BLOB_DB_EVENT_TAMPERED, BLOB_DB_EVENT_BUCKET, bid);
+		return -1;
+	}
+	if (rc < 0) {
+		return rc;
 	}
 	return bid;
 }
@@ -3027,7 +3984,7 @@ static int index_load(uint64_t id, uint8_t *ids, struct blob_db_index_hdr *h)
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, false, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -3130,7 +4087,7 @@ static int seg_chunk_read(uint64_t owner, uint64_t seg_id, uint16_t seq,
 	const uint16_t bid = id_to_bucket(seg_id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, false, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -3199,7 +4156,7 @@ static int seg_write_chunk(uint64_t owner, uint16_t seq, const void *chunk,
 
 		const uint16_t bid = id_to_bucket(sid);
 		bool formatted;
-		int rc = read_bucket_hdr(bid, &formatted);
+		int rc = read_bucket_hdr(bid, true, &formatted);
 
 		if (rc < 0) {
 			return rc;
@@ -3265,7 +4222,7 @@ static int seg_release_one(uint64_t sid)
 	bool formatted;
 	bool compacted = false;
 	off_t cursor;
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, true, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -3330,7 +4287,7 @@ static int seg_sweep(uint64_t owner)
 	for (uint16_t bid = 0; bid < st.n_buckets; bid++) {
 		bool formatted;
 
-		if (read_bucket_hdr(bid, &formatted) < 0 || !formatted) {
+		if (read_bucket_hdr(bid, false, &formatted) < 0 || !formatted) {
 			continue;
 		}
 
@@ -3344,7 +4301,7 @@ static int seg_sweep(uint64_t owner)
 			 * ourselves via a scan limited to what we have seen. */
 			struct slot_head sh;
 
-			if (cursor + (off_t)BLOB_DB_SLOT_OVERHEAD >
+			if (cursor + (off_t)BLOB_DB_SLOT_MIN_OVERHEAD >
 			    (off_t)st.peb_size) {
 				break;
 			}
@@ -3359,7 +4316,8 @@ static int seg_sweep(uint64_t owner)
 				break;
 			}
 
-			const size_t ssz = slot_size_for(sh.hdr.val_len);
+			const size_t ssz = slot_size_of(sh.hdr.flags,
+							sh.hdr.val_len);
 
 			if (cursor + (off_t)ssz > (off_t)st.peb_size) {
 				break;
@@ -3447,7 +4405,7 @@ static int index_commit(uint64_t id, const struct blob_db_index_hdr *h,
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, true, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -3761,7 +4719,7 @@ static int get_impl(uint64_t id, void *out, size_t out_sz, size_t *out_len)
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, false, &formatted);
 	if (rc < 0) {
 		return rc;
 	}
@@ -3774,6 +4732,9 @@ static int get_impl(uint64_t id, void *out, size_t out_sz, size_t *out_len)
 	struct bucket_scan sc;
 
 	rc = find_live_slot(bid, id, &sc, g_bbuf);
+	if (rc == -ENOENT) {
+		return absent_or_eio(bid);
+	}
 	if (rc < 0) {
 		return rc;
 	}
@@ -3877,7 +4838,7 @@ static int update_impl(uint64_t id, const void *payload, size_t len)
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, true, &formatted);
 	if (rc < 0) {
 		return rc;
 	}
@@ -4124,7 +5085,7 @@ static int delete_impl(uint64_t id)
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, true, &formatted);
 	if (rc < 0) {
 		return rc;
 	}
@@ -4232,7 +5193,7 @@ static bool exists_impl(uint64_t id)
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
 
-	if (read_bucket_hdr(bid, &formatted) < 0 || !formatted) {
+	if (read_bucket_hdr(bid, false, &formatted) < 0 || !formatted) {
 		return false;
 	}
 
@@ -4258,10 +5219,20 @@ static bool exists_impl(uint64_t id)
 typedef int (*live_slot_visit_t)(uint64_t id, const uint8_t *payload,
 				  uint16_t val_len, void *user);
 
-static int for_each_live_slot(const uint8_t *buf,
-			      live_slot_visit_t cb, void *user)
+/* With @p open, a protected store hands the callback the payload opened into
+ * g_slot_buf (free outside an append, and a callback may not call back in),
+ * and a slot that does not authenticate -- a forged tombstone included -- is
+ * not visited but sets *@p unreadable to -EIO. Without it (count), only the
+ * clear headers are read. */
+static int for_each_live_slot(const uint8_t *buf, uint16_t bid, bool open,
+			      live_slot_visit_t cb, void *user,
+			      int *unreadable)
 {
 	off_t cursor = BLOB_DB_BUCKET_DATA_OFF;
+
+	ARG_UNUSED(bid);
+	ARG_UNUSED(open);
+	ARG_UNUSED(unreadable);
 
 	for (;;) {
 		struct slot_view sv;
@@ -4284,11 +5255,33 @@ static int for_each_live_slot(const uint8_t *buf,
 			IS_ENABLED(CONFIG_BLOB_DB_LARGE_PAYLOADS) &&
 			(sv.flags & BLOB_DB_SLOT_F_SEGMENT);
 
-		if (!superseded && !internal &&
-		    !(sv.flags & BLOB_DB_SLOT_F_TOMBSTONE)) {
-			const uint8_t *payload = buf + cursor +
-						 sizeof(struct blob_db_slot_hdr) +
-						 sizeof(uint64_t);
+		if (superseded || internal) {
+			cursor += sv.total_size;
+			continue;
+		}
+
+		const uint8_t *payload = buf + cursor + slot_payload_off(sv.flags);
+
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+		if (open) {
+			const uint8_t *cbase =
+				((const struct blob_db_bucket_hdr *)buf)->cbase;
+			const int orc = resident_open(buf, cursor, cbase,
+						      g_slot_buf);
+
+			if (orc == -EACCES) {
+				slot_tampered(bid, cursor);
+				*unreadable = -EIO;
+				cursor += sv.total_size;
+				continue;
+			}
+			if (orc < 0) {
+				return orc;
+			}
+			payload = g_slot_buf;
+		}
+#endif
+		if (!(sv.flags & BLOB_DB_SLOT_F_TOMBSTONE)) {
 			uint16_t plen = sv.val_len;
 #if defined(CONFIG_BLOB_DB_DELTA)
 			/* Report the value a chain describes, not the delta. */
@@ -4333,13 +5326,19 @@ static size_t count_impl(void)
 		if (read_bucket(bid, g_bbuf) < 0) {
 			continue;
 		}
-		if (!bucket_hdr_valid(g_bbuf, bid)) {
+		bool formatted;
+
+		/* The header's MAC too: a bucket that answers -EIO to every
+		 * read holds no objects count() could vouch for. */
+		if (bucket_check(g_bbuf, bid, true, &formatted) < 0 ||
+		    !formatted) {
 			continue;
 		}
 		/* count() has no error to return. A bucket holding a foreign
 		 * slot counts the objects before it, as a bucket it cannot read
 		 * counts none (see blob_db_count()). */
-		(void)for_each_live_slot(g_bbuf, count_visitor, &total);
+		(void)for_each_live_slot(g_bbuf, bid, false, count_visitor,
+					 &total, NULL);
 	}
 	return total;
 }
@@ -4366,12 +5365,21 @@ static int iterate_impl(blob_db_iter_cb_t cb, void *user)
 	}
 
 	struct iterate_trampoline t = { .user_cb = cb, .user = user };
+	int unreadable = 0;
 
 	for (uint16_t bid = 0; bid < st.n_buckets; bid++) {
+		bool formatted;
+
 		if (read_bucket(bid, g_bbuf) < 0) {
 			continue;
 		}
-		if (!bucket_hdr_valid(g_bbuf, bid)) {
+		/* A bucket that cannot be trusted is not empty: visit the rest,
+		 * then say the walk was incomplete. */
+		if (bucket_check(g_bbuf, bid, true, &formatted) < 0) {
+			unreadable = -EIO;
+			continue;
+		}
+		if (!formatted) {
 			continue;
 		}
 
@@ -4383,13 +5391,14 @@ static int iterate_impl(blob_db_iter_cb_t cb, void *user)
 			return -EIO;
 		}
 
-		int rc = for_each_live_slot(g_bbuf, iterate_visitor, &t);
+		int rc = for_each_live_slot(g_bbuf, bid, true, iterate_visitor,
+					    &t, &unreadable);
 
 		if (rc) {
 			return rc;  /* user-requested early stop */
 		}
 	}
-	return 0;
+	return unreadable;
 }
 
 #if defined(CONFIG_BLOB_DB_INSPECT)
@@ -4465,7 +5474,7 @@ static int size_impl(uint64_t id, size_t *out_size)
 
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, false, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -4477,6 +5486,9 @@ static int size_impl(uint64_t id, size_t *out_size)
 	struct bucket_scan sc;
 
 	rc = find_live_slot(bid, id, &sc, g_bbuf);
+	if (rc == -ENOENT) {
+		return absent_or_eio(bid);
+	}
 	if (rc < 0) {
 		return rc;
 	}
@@ -4578,7 +5590,7 @@ static int read_impl(uint64_t id, size_t offset, void *out, size_t len,
 
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, false, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -4590,6 +5602,9 @@ static int read_impl(uint64_t id, size_t offset, void *out, size_t len,
 	struct bucket_scan sc;
 
 	rc = find_live_slot(bid, id, &sc, g_bbuf);
+	if (rc == -ENOENT) {
+		return absent_or_eio(bid);
+	}
 	if (rc < 0) {
 		return rc;
 	}
@@ -4663,7 +5678,7 @@ static int write_impl(uint64_t id, size_t offset, const void *buf,
 
 	const uint16_t bid = id_to_bucket(id);
 	bool formatted;
-	int rc = read_bucket_hdr(bid, &formatted);
+	int rc = read_bucket_hdr(bid, true, &formatted);
 
 	if (rc < 0) {
 		return rc;
@@ -4816,7 +5831,7 @@ err:
 	/* Only unwind what this call set up: a format that fails on an already
 	 * mounted store leaves it mounted, as it always has. */
 	if (opened_here) {
-		blob_db_store_close();
+		store_close();
 	}
 	return rc;
 }
@@ -4873,17 +5888,25 @@ static int invalidate_buckets(int skip_bid)
 			continue;
 		}
 		const off_t off = peb_offset(BLOB_DB_FIRST_BUCKET + bid);
-		uint8_t peek[4];
+		uint8_t __aligned(4) peek[BUCKET_PEEK_LEN];
 		int rc = blob_db_store_read(off, peek, sizeof(peek));
 
 		if (rc < 0) {
 			LOG_ERR("invalidate: peek bid %u: %d", bid, rc);
 			return rc;
 		}
-		if (memcmp(peek, BUCKET_MAGIC, 4) != 0) {
+		/* Already unformatted. Any other header is retired too, valid
+		 * or not: a damaged one would otherwise outlive the erase as a
+		 * bucket that answers -EIO (bucket_classify()). */
+		if (bucket_classify(peek, bid, false) == BUCKET_UNFORMATTED) {
 			continue;
 		}
-		rc = blob_db_store_replace_is_atomic()
+		/* A protected store does not take a zeroed magic for
+		 * "unformatted" (anyone can clear bits), so it erases. On UBI
+		 * that erases every copy awaiting reclaim too. */
+		rc = IS_ENABLED(CONFIG_BLOB_DB_PROTECTED)
+			     ? blob_db_store_erase(off, st.peb_size)
+			: blob_db_store_replace_is_atomic()
 			     ? blob_db_store_replace(off, zeros, zlen)
 			     : blob_db_store_write(off, zeros, zlen);
 		if (rc < 0) {
@@ -4977,20 +6000,29 @@ static int preformat_step(bool format, bool *formatted)
 	while (st.maint_scanned < st.n_buckets) {
 		const uint16_t bid = (uint16_t)((st.maint_start + st.maint_scanned) %
 						st.n_buckets);
-		struct blob_db_bucket_hdr peek;
+		uint8_t __aligned(4) peek[BUCKET_PEEK_LEN];
 
 		if (bid == root_bid) {
 			st.maint_scanned++;
 			continue;
 		}
 
-		int rc = blob_db_store_read(bucket_offset(bid), &peek, sizeof(peek));
+		int rc = blob_db_store_read(bucket_offset(bid), peek, sizeof(peek));
 
 		if (rc < 0) {
 			LOG_ERR("maintain: read bid %u: %d", bid, rc);
 			return rc;
 		}
-		if (bucket_hdr_valid((const uint8_t *)&peek, bid)) {
+
+		/* Only a bucket with nothing a format could destroy is fresh: a
+		 * header that cannot be trusted over slots is left for the
+		 * operations to report (bucket_check()). */
+		const enum bucket_class cls = bucket_classify(peek, bid, true);
+
+		if (cls == BUCKET_CRYPTO_ERR) {
+			return -EIO;
+		}
+		if (cls != BUCKET_UNFORMATTED) {
 			st.maint_scanned++;
 			continue;
 		}

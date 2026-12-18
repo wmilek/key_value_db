@@ -423,9 +423,10 @@ typedef int (*blob_db_iter_cb_t)(uint64_t id,
  * @retval 0        full walk completed
  * @retval other    value the callback returned to abort early
  * @retval -ENODEV  not mounted
- * @retval -EIO     flash I/O error, or a bucket holds a slot this build cannot
- *                  read (see @ref blob_db_foreign); checked before any callback
- *                  for that bucket
+ * @retval -EIO     flash I/O error; a bucket holds a slot this build cannot
+ *                  read (see @ref blob_db_foreign), checked before any callback
+ *                  for that bucket; or a bucket whose header or a slot cannot
+ *                  be trusted was skipped, and every other bucket was visited
  */
 int blob_db_iterate(blob_db_iter_cb_t cb, void *user);
 

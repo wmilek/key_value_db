@@ -226,8 +226,8 @@ sector beside an ok one as doubt (§5.1).
 **Features** (§4 of the proposal). `incompat`, `ro_compat` and `compat` replace
 the old major per feature combination. A slot-flag feature is set at format:
 `LARGE_PAYLOADS` (bit 0) owns slot flags `INDEXED` and `SEGMENT`, `DELTA`
-(bit 2) owns slot flag `DELTA` (§3.6), and slot flag bit 4 is reserved for
-`PROTECTED`'s `COMPACTED`. A build writes a feature's flags only into a store
+(bit 2) owns slot flag `DELTA` (§3.6), and `PROTECTED` (bit 1) owns slot flag
+bit 4, `COMPACTED` (§3.7). A build writes a feature's flags only into a store
 whose headers carry the bit, so a build without the feature may mount a store
 formatted without it. A build refuses a store with an
 `incompat` or `ro_compat` bit it does not know, in any ok header.
@@ -283,6 +283,27 @@ offset 0x010   entry slot stream (append-only)
 
 The header is written once per erase (first format or each compact); inserts
 append slots after it.
+
+Only a bucket with nothing to lose counts as **unformatted**, and only that
+one is formatted by the next write to it:
+
+| Header reads as | Meaning | Every operation |
+|---|---|---|
+| erased (all `0xff`) | never written, or erased by a format | unformatted: `get` → `-ENOENT`; a write formats it |
+| magic zeroed | retired by `erase_all`, or by a format of blank masters (§3.1) | unformatted |
+| bad, first slot behind it erased | a format torn inside its header write | unformatted |
+| magic and CRC verify, `bucket_id` matches | ok | read and append |
+| CRC fails, over a programmed slot | damaged | `-EIO`; never formatted |
+| CRC verifies, another `bucket_id`, over a programmed slot | displaced (a sector remapped onto this one) | `-EIO`; never formatted |
+
+A damaged or displaced bucket used to read as unformatted: one bit flip in its
+header hid its blobs as absent, and the next write formatted over them. It now
+answers `-EIO` to `get`, `size`, `read`, `update`, `write` and `delete`;
+`exists` is false; `count` leaves it out; `iterate` visits every other bucket
+and then returns `-EIO`; `prepare` and mount leave it alone. Mount still
+succeeds. `BLOB_DB_AUTOFORMAT_ON_CORRUPT=y` restores the old behaviour for
+such a bucket as well as for the masters: it reads as unformatted, and the
+next write to it formats it.
 
 ### 3.3 Entry slot
 
@@ -401,6 +422,116 @@ Compaction writes the value a live chain describes as one full slot, so no
 delta survives a compaction. A chain that does not resolve is not dropped:
 compaction refuses the bucket instead, as it does any slot it cannot read.
 
+### 3.7 Protected store (`CONFIG_BLOB_DB_PROTECT`)
+
+Authentication (`PROTECT_AUTH`, AES-CMAC) or authenticated encryption
+(`PROTECT_AEAD`, AES-CCM) of every slot and of blob_db's own metadata. The
+design, threat model and the alternatives it rejected are in
+`doc/proposals/2026-10-15-blob-db-protection.md` (cited here as [P]); this
+section records the format as built.
+
+**Format.** The `incompat` feature `PROTECTED` (bit 1; it owns slot flag bit
+4, `COMPACTED`) on the major-5 master (`doc/proposals/2026-10-28-master-log.md`
+§3). A protected build requires the feature — adopting an unprotected store
+would accept slots nobody authenticated — and an unprotected build refuses it
+as it does any unknown incompat bit. The header's `suite` byte (36) names the
+mode in its low nibble and the tag length / 4 in its high one; a build mounts
+only its own suite, anything else is `-ENOTSUP`.
+
+```
+master header   bytes 0..63 as §3.1 of the master-log proposal, with suite
+(84 B)          (36) and store_uuid (40..55); then mac[16] = CMAC(K_meta,
+                [0, 64)) at 64..79 and tail_crc32 over [0, 80) at 80..83
+master record   bytes 0..43 as unprotected (seq_hint, AEAD, among them); then
+(64 B)          mac[16] = CMAC(K_meta, LE32(rot_gen) || [0, 44)) at 44..59
+                and crc32 over LE32(rot_gen) || [0, 60) at 60..63
+bucket (48 B)   magic, bucket_id, reserved, gen, cbase[12] (12..23; AEAD),
+                reserved, mac[16] = CMAC(K_meta, [0, 28)), hdr_crc32 over
+                [0, 44)
+scratch seal    magic, image_len, image_crc32, bucket_id, reserved, image_gen,
+(40 B)          mac[16] = CMAC(K_meta, seal[0, 20) || image), seal_crc32
+
+slot            AUTH            head(12) |         payload[L] | tag[T] | crc16
+                AEAD appended   head(12) | nonce | P[L]       | tag[T] | crc16
+                AEAD compacted  head(12) |         P[L]       | tag[T] | crc16
+```
+
+`DATA_OFF` is 48. T is 8 (default) or 16. The CRC16 comes last and covers every
+byte before it, tag included; a slot's size still follows from `flags` and
+`val_len` alone (the COMPACTED flag, bit 4, AEAD only, means "no stored nonce").
+AUTH tags `head || payload`; AEAD encrypts the payload with AAD = every clear
+byte before the ciphertext — the head, a stored nonce, and a SEGMENT slot's
+12-byte owner/seq prefix, which stays in the clear so the sweep finds owners
+without decrypting.
+
+**Keys** ([P] §3.1). One PSA key handle (`BLOB_DB_KEY`) feeds HKDF-SHA256 with
+salt `"blob_db/v1"` and info `label || store_uuid`: K_slot (CMAC or CCM) and
+K_meta (CMAC-128), volatile, derived at mount and destroyed at unmount. On UBI
+the same handle keys UBI under UBI's own labels. The uuid is drawn at every
+format, so a counter that starts again after a format starts under a new key.
+
+**Nonces** (AEAD; master-log proposal §6.2). An appended slot stores
+`salt(4) || LE64(seq)`. `seq` is a store-wide counter with a leading ceiling
+`seq_hint` in every master record, raised `BLOB_DB_SEQ_STEP` ahead before any
+value past the old one is used, exactly as `next_id_hint` (§13.1); mount
+resumes at the ceiling, and `erase_all` never lowers it. `salt` is 32 random
+bits per mount with bit 7 of its first byte clear, so a master rolled back to
+an old ceiling still gives distinct nonces. Compaction writes no master (D17):
+it draws a random 96-bit `cbase` with bit 7 of byte 0 set, and a compacted
+slot at offset `off` uses `BE96(2^95 | ((c + off) mod 2^95))`, `c` being
+`cbase` read big-endian, so no compacted slot carries a nonce and none can
+equal an appended one. A `cbase` of 0 means the bucket was never compacted;
+without entropy, compaction writes nothing.
+
+**Checks.** Everywhere: erased → structure → CRC → MAC. A CRC that fails is
+damage (`BLOB_DB_EVENT_CORRUPT`); a CRC that verifies over a MAC or tag that
+does not is tampering (`BLOB_DB_EVENT_TAMPERED`). MACs are compared only by
+`psa_mac_verify*` and `psa_aead_verify`.
+
+| Object | Damaged (CRC) | Tampered (MAC/tag) |
+|---|---|---|
+| master | ignored; the other may win | ignored; the other may win. Two authentic masters with different uuids: `-EIO` |
+| bucket header | `-EIO` (§3.2) | `-EIO` (§3.2) |
+| slot | skipped: the read falls back to the newest older slot | `-EIO`, no fallback |
+| scratch seal | unsealed: the bucket is left as it is | likewise |
+
+A zeroed magic does not mean "unformatted" in a protected store (anyone can
+clear bits), so `erase_all` erases each bucket it retires. Autoformat is not
+available (`BLOB_DB_AUTOFORMAT_ON_CORRUPT` depends on `PROTECT_NONE`).
+
+**Where the header MAC is checked.** Mount no longer scans every bucket
+(§5.1), so there is no single pass to check them all in. It is checked: by the
+mount-time id scan when that runs; by every writer before it appends or
+formats (one 48-byte read and one CMAC over 28 bytes, reads of a slot index
+cursor included); by a read about to answer `-ENOENT`, so a displaced bucket
+answers `-EIO`, not "absent"; and by compaction, `count` and `iterate` on the
+resident image. A read that finds its slot does not check it: the slot's tag
+covers the id and, through the key, the store, and a forged `cbase` only makes
+a compacted slot's tag fail.
+
+**Read path.** `slot_verify()` reads `[nonce] || P || tag || crc` in one
+transaction, checks the CRC, then verifies or decrypts in place in the staging
+buffer, never in the caller's. A compacted slot costs one more 12-byte read of
+its bucket's `cbase`. `iterate` opens each live slot into the slot staging
+buffer before calling back; `count`, the walk and mount read only clear
+headers.
+
+**Delta slots** (§3.6) are not available in a protected build yet
+(`BLOB_DB_DELTA` depends on `PROTECT_NONE`): chains are replayed from a
+resident image without opening their links.
+
+**Compaction.** As §5.6, but a tombstone is dropped only if it authenticates,
+and in AEAD every kept slot is opened from the old image, resealed COMPACTED
+under the new header's `cbase` at its new offset, and moved in (it is never
+longer than the slot it replaces, so the in-place rewrite holds). A slot that does not authenticate is copied as it is, so it keeps
+reading `-EIO`: compaction never decides what tampered data means. Recovery
+copies a sealed scratch image byte for byte once its seal MAC verifies.
+
+**Costs** (estimates; [P] §4 has the table). Per slot: AUTH +T B, AEAD
+appended +T+12 B, compacted +T B. Per bucket: +32 B of header. RAM: the uuid,
+the counter, its ceiling and the salt; the keys live in PSA. The payload cap a
+geometry sustains is `(sector − 48)/2 − overhead`, checked at mount as before.
+
 ## 4. Slot semantics — latest wins
 
 A bucket is an append-only log of operations on the ids hashing to it.
@@ -501,7 +632,7 @@ bound or freshly allocated (§13.5).
 
 Walk the bucket by slot header (12 B per slot: header + id), tracking the
 latest match, apply latest-wins (§4); then read and CRC-verify just that slot's
-payload. No whole-sector read — the point of the header-driven walk is that
+payload — and, in a protected store, its tag (§3.7). No whole-sector read — the point of the header-driven walk is that
 answering one lookup costs O(slots) small reads instead of one erase-block read,
 which on 64 KB sectors is the difference between ~12 B per slot and 64 KB.
 
@@ -643,7 +774,8 @@ erase scratch                                        ── leaves the window
 No master is written. The sealed scratch is what marks the window, and mount
 restores the bucket from it whatever the master says (§6.1). On a backend that
 replaces a block atomically (UBI with `CONFIG_BLOB_DB_UBI_ATOMIC_REPLACE`), the
-bucket is replaced in one call and scratch is not used.
+bucket is replaced in one call and scratch is not used. A protected store
+adds the AEAD reseal and the seal MAC (§3.7).
 
 ### 5.6a Segmented `update` / `delete`, and the sweep
 
@@ -807,6 +939,13 @@ A record write that fails without a power cut may leave its slot programmed,
 partly programmed or erased. The next update rotates instead of writing the
 next slot, so no erased slot ever lies below a written one.
 
+A protected store (§3.7) adds no primitive. Its nonce counter is persisted
+ahead of use: a torn record leaves the older one, whose ceiling still covers
+every value used. Compaction takes no counter values: it reseals under a
+random base drawn before the image is built in RAM, so a crash while
+resealing writes nothing, and a restored image reuses only the nonces its own
+bytes already carry.
+
 ### 6.1 Compaction crash table
 
 | Crash point | Mount sees | Recovery |
@@ -875,7 +1014,14 @@ BLOB_DB                        bool, select FLASH, FLASH_MAP, CRC
 BLOB_DB_PARTITION_LABEL        string, default "storage"
 BLOB_DB_MAX_PAYLOAD_LEN        int, default 256, range 1 65535  # geometry checked at mount
 BLOB_DB_SECTOR_BUF_SIZE        int, default 4096
-BLOB_DB_AUTOFORMAT_ON_CORRUPT  bool, default n   # erase on unusable masters (§3.1)
+BLOB_DB_AUTOFORMAT_ON_CORRUPT  bool, default n   # erase on unusable masters (§3.1); not with PROTECT
+choice BLOB_DB_PROTECT                           # §3.7
+    BLOB_DB_PROTECT_NONE   (default)             # CRCs only
+    BLOB_DB_PROTECT_AUTH                         # AES-CMAC per slot, feature PROTECTED
+    BLOB_DB_PROTECT_AEAD                         # AES-CCM per slot, feature PROTECTED
+choice BLOB_DB_PROTECT_TAG     8 (default) | 16  # bytes of tag per slot
+BLOB_DB_SEQ_STEP               int, default 65536   # AEAD nonce values per ceiling write
+choice BLOB_DB_KEY             BUILTIN (default, NOT secret) | APP   # UBI and PROTECT
 BLOB_DB_LARGE_PAYLOADS         bool, default n   # segmented objects (§3.5)
 BLOB_DB_MAX_OBJECT_LEN         int, default 131072   # validated at mount
 BLOB_DB_MAX_SEGMENTS           int, default 128      # 16 B of .bss each
