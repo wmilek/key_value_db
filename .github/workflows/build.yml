@@ -56,6 +56,10 @@ jobs:
           git config --global --add safe.directory '*'
           west init -l key_value_db
           west update --narrow -o=--depth=1
+          # zephyr tracks main, which can require newer Python packages than
+          # the :latest CI image ships (e.g. pyelftools>=0.32 for
+          # gen_kobject_list.py). Install what this checkout asks for.
+          pip install -r zephyr/scripts/requirements-base.txt
 
       # blob_db defaults to the UBI backend, so this is what the apps and the
       # suites without an explicit backend run on. tests/lib/blob_db pins both
@@ -96,6 +100,10 @@ jobs:
           git config --global --add safe.directory '*'
           west init -l key_value_db
           west update --narrow -o=--depth=1
+          # zephyr tracks main, which can require newer Python packages than
+          # the :latest CI image ships (e.g. pyelftools>=0.32 for
+          # gen_kobject_list.py). Install what this checkout asks for.
+          pip install -r zephyr/scripts/requirements-base.txt
 
       - name: Build app — flash_area backend (ARM)
         run: |
