@@ -188,6 +188,9 @@ static int fs_count_cb(uint64_t id, const void *p, size_t len, void *user)
 static void fs_before_each(void *fixture)
 {
 	ARG_UNUSED(fixture);
+	/* The slots forged here use the unprotected layout (no tag, no nonce);
+	 * protect.c forges flags against a protected store. */
+	Z_TEST_SKIP_IFDEF(CONFIG_BLOB_DB_PROTECTED);
 	blob_db_unmount();
 	zassert_ok(blob_db_mount(), "mount failed in setup");
 	zassert_ok(blob_db_format(), "format failed in setup");

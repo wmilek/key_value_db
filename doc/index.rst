@@ -66,6 +66,8 @@ instructions live in the repository ``README.md``.
    proposals/2026-10-28-master-log
    proposals/2026-11-01-master-log-implementation-plan
    proposals/2026-11-02-kvdb-tools
+   proposals/2026-10-15-data-protection
+   proposals/2026-10-15-blob-db-protection
 
 .. toctree::
    :maxdepth: 1

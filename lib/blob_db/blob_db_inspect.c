@@ -188,6 +188,23 @@ static int bucket_get_impl(uint16_t bid, struct blob_db_inspect_bucket *out,
 	return 0;
 }
 
+static int raw_read_impl(uint16_t bid, uint32_t off, void *buf, size_t len)
+{
+	struct blob_db_core_state st;
+
+	blob_db_core_state_get(&st);
+	if (!st.mounted) {
+		return -ENODEV;
+	}
+	if (bid >= st.n_buckets || !buf || off > st.peb_size ||
+	    len > st.peb_size - off) {
+		return -EINVAL;
+	}
+	return blob_db_store_read(
+		(off_t)(BLOB_DB_FIRST_BUCKET + bid) * (off_t)st.peb_size + off,
+		buf, len);
+}
+
 /* Under the blob_db lock: the bucket walk stages the sector in the core's
  * shared buffer, and both read the mount state. */
 int blob_db_inspect_info_get(struct blob_db_inspect_info *out)
@@ -205,6 +222,16 @@ int blob_db_inspect_bucket_get(uint16_t bid,
 {
 	blob_db_lock();
 	const int rc = bucket_get_impl(bid, out, cb, user);
+
+	blob_db_unlock();
+	return rc;
+}
+
+int blob_db_inspect_raw_read(uint16_t bid, uint32_t off, void *buf,
+			     size_t len)
+{
+	blob_db_lock();
+	const int rc = raw_read_impl(bid, off, buf, len);
 
 	blob_db_unlock();
 	return rc;

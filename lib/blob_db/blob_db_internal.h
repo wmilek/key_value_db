@@ -69,8 +69,10 @@
  * they belong to the incompat feature BLOB_DB_FEAT_LARGE_PAYLOADS below. */
 #define BLOB_DB_SLOT_F_INDEXED    (1u << 2)
 #define BLOB_DB_SLOT_F_SEGMENT    (1u << 3)
-/* Bit 4 is reserved for PROTECTED's COMPACTED (PR #63); see the registry
- * below. */
+/* AEAD only (feature PROTECTED): the slot was resealed by compaction and
+ * stores no nonce; its nonce derives from the bucket header's cbase and the
+ * slot's offset (doc/proposals/2026-10-28-master-log.md §6.2). */
+#define BLOB_DB_SLOT_F_COMPACTED  (1u << 4)
 /* DELTA marks a slot whose payload is the change from an older slot of the
  * same id in the same bucket (incompat feature BLOB_DB_FEAT_DELTA), laid out
  * as struct blob_db_delta_hdr followed by the changed bytes. */
@@ -88,16 +90,22 @@
  * mask covers the case where that discipline is broken.
  */
 #if defined(CONFIG_BLOB_DB_DELTA)
-#define BLOB_DB_SLOT_F_KNOWN                                                   \
+#define BLOB_DB_SLOT_F_KNOWN_BASE                                              \
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE |                    \
 	 BLOB_DB_SLOT_F_INDEXED | BLOB_DB_SLOT_F_SEGMENT | BLOB_DB_SLOT_F_DELTA)
 #elif defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
-#define BLOB_DB_SLOT_F_KNOWN                                                   \
+#define BLOB_DB_SLOT_F_KNOWN_BASE                                              \
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE |                    \
 	 BLOB_DB_SLOT_F_INDEXED | BLOB_DB_SLOT_F_SEGMENT)
 #else
-#define BLOB_DB_SLOT_F_KNOWN                                                   \
+#define BLOB_DB_SLOT_F_KNOWN_BASE                                              \
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE)
+#endif
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+#define BLOB_DB_SLOT_F_KNOWN                                                   \
+	(BLOB_DB_SLOT_F_KNOWN_BASE | BLOB_DB_SLOT_F_COMPACTED)
+#else
+#define BLOB_DB_SLOT_F_KNOWN      BLOB_DB_SLOT_F_KNOWN_BASE
 #endif
 
 /* Whether a slot's flags byte says something this build cannot read: a bit
@@ -116,27 +124,33 @@
  * is set at format (D7), and a build writes its flags only into a store whose
  * headers carry it (D20). */
 #define BLOB_DB_FEAT_LARGE_PAYLOADS  (1u << 0)   /* incompat; INDEXED, SEGMENT */
-/* bit 1: PROTECTED (phase 2, PR #63), owns slot flag bit 4 COMPACTED */
+/* incompat; COMPACTED (AEAD suites). Set at format only, and required by a
+ * protected build (§4.3): the store does not get to say it is unprotected. */
+#define BLOB_DB_FEAT_PROTECTED       (1u << 1)
 #define BLOB_DB_FEAT_DELTA           (1u << 2)   /* incompat; DELTA */
 
 #define BLOB_DB_SLOT_F_BASE                                                    \
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE)
-#define BLOB_DB_SLOT_F_PROTECTED_RESERVED  (1u << 4)
+#define BLOB_DB_FEAT_FLAGS_PROTECTED  BLOB_DB_SLOT_F_COMPACTED
 #define BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS                                      \
 	(BLOB_DB_SLOT_F_INDEXED | BLOB_DB_SLOT_F_SEGMENT)
 #define BLOB_DB_FEAT_FLAGS_DELTA  BLOB_DB_SLOT_F_DELTA
 BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS & BLOB_DB_SLOT_F_BASE) == 0,
 	     "a feature's slot flags must not overlap the base flags");
+BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_PROTECTED &
+	      (BLOB_DB_SLOT_F_BASE | BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS)) == 0,
+	     "two features own the same slot flag");
 BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_DELTA &
 	      (BLOB_DB_SLOT_F_BASE | BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS |
-	       BLOB_DB_SLOT_F_PROTECTED_RESERVED)) == 0,
+	       BLOB_DB_FEAT_FLAGS_PROTECTED)) == 0,
 	     "two features own the same slot flag");
 
 /* The incompat features this library implements, whether or not a build is
  * configured with them: a store carrying one of them needs a differently
  * configured build, not a newer one. */
 #define BLOB_DB_LIB_INCOMPAT                                                   \
-	(BLOB_DB_FEAT_LARGE_PAYLOADS | BLOB_DB_FEAT_DELTA)
+	(BLOB_DB_FEAT_LARGE_PAYLOADS | BLOB_DB_FEAT_PROTECTED |                 \
+	 BLOB_DB_FEAT_DELTA)
 
 /* What this build knows, writes at format, and requires of a store. */
 #ifdef CONFIG_BLOB_DB_LARGE_PAYLOADS
@@ -149,8 +163,46 @@ BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_DELTA &
 #else
 #define BLOB_DB_BUILD_INCOMPAT_DELTA 0u
 #endif
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+#define BLOB_DB_BUILD_INCOMPAT_PROT BLOB_DB_FEAT_PROTECTED
+#else
+#define BLOB_DB_BUILD_INCOMPAT_PROT 0u
+#endif
 #define BLOB_DB_BUILD_INCOMPAT                                                 \
-	(BLOB_DB_BUILD_INCOMPAT_LP | BLOB_DB_BUILD_INCOMPAT_DELTA)
+	(BLOB_DB_BUILD_INCOMPAT_LP | BLOB_DB_BUILD_INCOMPAT_PROT |              \
+	 BLOB_DB_BUILD_INCOMPAT_DELTA)
+
+/* Protection suite (§4.3), in the header's suite byte: the mode in the low
+ * nibble, the slot tag length / 4 in the high one. 0 in an unprotected
+ * store. One value, not bits: the modes exclude each other. */
+#define BLOB_DB_SUITE_AUTH_CMAC   1
+#define BLOB_DB_SUITE_AEAD_CCM    2
+#if defined(CONFIG_BLOB_DB_PROTECT_AUTH)
+#define BLOB_DB_SUITE                                                          \
+	(BLOB_DB_SUITE_AUTH_CMAC | ((CONFIG_BLOB_DB_PROTECT_TAG_LEN / 4) << 4))
+#elif defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+#define BLOB_DB_SUITE                                                          \
+	(BLOB_DB_SUITE_AEAD_CCM | ((CONFIG_BLOB_DB_PROTECT_TAG_LEN / 4) << 4))
+#else
+#define BLOB_DB_SUITE             0
+#endif
+
+/* Per-slot tag and stored nonce. */
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+#define BLOB_DB_TAG_LEN           CONFIG_BLOB_DB_PROTECT_TAG_LEN
+#else
+#define BLOB_DB_TAG_LEN           0
+#endif
+#if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
+#define BLOB_DB_NONCE_LEN         12
+#else
+#define BLOB_DB_NONCE_LEN         0
+#endif
+
+/* Store identity, drawn at format, in every derived key. */
+#define BLOB_DB_UUID_LEN          16
+/* Metadata MACs: full AES-CMAC. */
+#define BLOB_DB_META_MAC_LEN      16
 
 /* The payload of a DELTA slot (feature DELTA): this header, then the changed
  * bytes. Every field is little-endian.
@@ -184,9 +236,13 @@ BUILD_ASSERT(sizeof(struct blob_db_delta_hdr) == 7, "delta header drift");
 /* prev_off is 16 bits, so a store with deltas has buckets of at most 64 KiB. */
 #define BLOB_DB_DELTA_MAX_BUCKET  65536u
 #define BLOB_DB_BUILD_RO_COMPAT   0u
-#define BLOB_DB_BUILD_REQUIRED    0u   /* phase 2: PROTECTED */
-#define BLOB_DB_BUILD_SUITE       0u
-#define BLOB_DB_BUILD_HDR_LEN     64u  /* phase 2: 84 when protected */
+#define BLOB_DB_BUILD_REQUIRED    BLOB_DB_BUILD_INCOMPAT_PROT
+#define BLOB_DB_BUILD_SUITE       BLOB_DB_SUITE
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+#define BLOB_DB_BUILD_HDR_LEN     84u  /* header, MAC, tail CRC */
+#else
+#define BLOB_DB_BUILD_HDR_LEN     64u
+#endif
 
 /* Frozen compatibility prefix (12 B).
  *
@@ -249,8 +305,20 @@ BUILD_ASSERT(offsetof(struct blob_db_master_hdr, store_uuid) == 40, "hdr drift")
 BUILD_ASSERT(offsetof(struct blob_db_master_hdr, max_payload_len) == 56,
 	     "hdr drift");
 BUILD_ASSERT(offsetof(struct blob_db_master_hdr, hdr_crc32) == 60, "hdr drift");
-BUILD_ASSERT(sizeof(struct blob_db_master_hdr) <= BLOB_DB_MASTER_HDR_MAX,
+
+/* A protected header (hdr_len 84) appends a MAC and a second CRC. Check
+ * order, as everywhere: erased, then CRC (damage), then MAC (tampering). The
+ * tail CRC keeps the two apart for the MAC bytes themselves. */
+struct __packed blob_db_master_tail {
+	uint8_t  mac[BLOB_DB_META_MAC_LEN]; /* 64..79  CMAC(K_meta, [0, 64))    */
+	uint32_t tail_crc32;      /* 80..83  CRC32-IEEE over [0, 80)            */
+};
+BUILD_ASSERT(sizeof(struct blob_db_master_hdr) +
+		     sizeof(struct blob_db_master_tail) <= BLOB_DB_MASTER_HDR_MAX,
 	     "master header exceeds the bound older readers can stage");
+BUILD_ASSERT(sizeof(struct blob_db_master_hdr) +
+		     sizeof(struct blob_db_master_tail) == 84,
+	     "protected master header drift");
 
 /* Record (48 B unprotected): a full copy of the mutable state. Its CRC covers
  * LE32(rot_gen) of its own header too (D16), and rec_no must equal its slot,
@@ -276,23 +344,63 @@ BUILD_ASSERT(offsetof(struct blob_db_master_rec, fuses) == 36,
 	     "the fuse word is frozen at record bytes 36..39 for major 5");
 BUILD_ASSERT(offsetof(struct blob_db_master_rec, crc32) == 44, "rec drift");
 
-/* Bucket sector header (16 B). Lives at offset 0 of every bucket sector,
- * written once after that sector is erased. */
+/* A protected record (64 B) puts a MAC where the unprotected CRC was, and the
+ * CRC after it (§3.2):
+ *
+ *     [0, 44)   as struct blob_db_master_rec
+ *     44..59    mac    AES-CMAC-128(K_meta, LE32(rot_gen) ‖ [0, 44))
+ *     60..63    crc32  CRC32-IEEE over LE32(rot_gen) ‖ [0, 60)
+ */
+#define BLOB_DB_MASTER_REC_BODY   offsetof(struct blob_db_master_rec, crc32)
+#define BLOB_DB_MASTER_REC_P_LEN  64u
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+#define BLOB_DB_MASTER_REC_LEN    BLOB_DB_MASTER_REC_P_LEN
+#else
+#define BLOB_DB_MASTER_REC_LEN    sizeof(struct blob_db_master_rec)
+#endif
+
+/* Bucket sector header. Lives at offset 0 of every bucket sector, written
+ * once after that sector is erased: 16 B, or 48 B in a protected store, which
+ * adds the AEAD compaction nonce base and a MAC. */
 struct __packed blob_db_bucket_hdr {
 	uint8_t  magic[4];        /* 'B','D','B','H' */
 	uint16_t bucket_id;       /* redundant sanity check */
 	uint16_t reserved;
 	uint32_t gen;             /* incremented on each compaction of this bucket */
-	uint32_t hdr_crc32;       /* CRC32-IEEE over the preceding 12 bytes */
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	uint8_t  cbase[12];       /* 12..23  AEAD: nonce base of COMPACTED slots,
+				   *         random per compaction with bit 7 of
+				   *         byte 0 set; 0 = none (always 0 in
+				   *         AUTH) (§6.2)                      */
+	uint32_t reserved1;       /* 24..27                                    */
+	uint8_t  mac[BLOB_DB_META_MAC_LEN]; /* 28..43  CMAC(K_meta, [0, 28))   */
+#endif
+	uint32_t hdr_crc32;       /* CRC32-IEEE over every byte before it */
 };
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+BUILD_ASSERT(sizeof(struct blob_db_bucket_hdr) == 48,
+	     "blob_db_bucket_hdr layout drift");
+#else
 BUILD_ASSERT(sizeof(struct blob_db_bucket_hdr) == 16,
 	     "blob_db_bucket_hdr layout drift");
+#endif
 
 /* Entry slot header (4 B). Full slot on flash:
  *
  *     slot_hdr (4) | id (8 LE) | payload[val_len] | crc16 (2 LE)
  *
  * The CRC16 is CCITT(0xFFFF) over slot_hdr + id + payload.
+ *
+ * A protected store adds a tag after the payload and, for an appended AEAD
+ * slot, a nonce before it; the CRC still comes last, over every byte before
+ * it, tag included:
+ *
+ *     AUTH            slot_hdr | id |         payload[L] | tag[T] | crc16
+ *     AEAD appended   slot_hdr | id | nonce | P[L]       | tag[T] | crc16
+ *     AEAD compacted  slot_hdr | id |         P[L]       | tag[T] | crc16
+ *
+ * The CRC tells damage (a torn append, bit rot: fall back to the older slot)
+ * from tampering (a CRC that verifies over a tag that does not: -EIO).
  */
 struct __packed blob_db_slot_hdr {
 	uint8_t  flags;           /* BLOB_DB_SLOT_F_* bits */
@@ -302,10 +410,16 @@ struct __packed blob_db_slot_hdr {
 BUILD_ASSERT(sizeof(struct blob_db_slot_hdr) == 4,
 	     "blob_db_slot_hdr layout drift");
 
-/* Per-slot overhead (header + id + crc). */
-#define BLOB_DB_SLOT_OVERHEAD                                                  \
-	(sizeof(struct blob_db_slot_hdr) + sizeof(uint64_t) + sizeof(uint16_t))
+/* Per-slot overhead of the smallest slot (header + id + tag + crc): an
+ * unprotected or AUTH slot, or a compacted AEAD one. */
+#define BLOB_DB_SLOT_MIN_OVERHEAD                                              \
+	(sizeof(struct blob_db_slot_hdr) + sizeof(uint64_t) +                  \
+	 BLOB_DB_TAG_LEN + sizeof(uint16_t))
+/* Per-slot overhead of an appended slot, nonce included. */
+#define BLOB_DB_SLOT_OVERHEAD    (BLOB_DB_SLOT_MIN_OVERHEAD + BLOB_DB_NONCE_LEN)
+#if !defined(CONFIG_BLOB_DB_PROTECTED)
 BUILD_ASSERT(BLOB_DB_SLOT_OVERHEAD == 14, "slot overhead drift");
+#endif
 
 /* Data area within a bucket starts immediately after its header. */
 #define BLOB_DB_BUCKET_DATA_OFF   (sizeof(struct blob_db_bucket_hdr))
@@ -324,14 +438,29 @@ BUILD_ASSERT(BLOB_DB_SLOT_OVERHEAD == 14, "slot overhead drift");
  * which the UBI backend's ubi_leb_write_at() mapping relies on — the reason
  * the header is not simply written last instead.
  */
+/* A protected store's seal also names the bucket and carries a MAC over
+ * itself and the whole image, checked once per recovery and never on a read
+ * (40 B). */
 struct __packed blob_db_scratch_seal {
 	uint8_t  magic[4];        /* 'B','D','S','L'                          */
 	uint32_t image_len;       /* bytes of compacted image at offset 0      */
 	uint32_t image_crc32;     /* CRC32-IEEE over those image_len bytes     */
-	uint32_t seal_crc32;      /* CRC32-IEEE over the preceding 12 bytes    */
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+	uint16_t bucket_id;       /* 12..13  the bucket the image is for       */
+	uint16_t reserved;        /* 14..15                                    */
+	uint32_t image_gen;       /* 16..19  the image's bucket header gen     */
+	uint8_t  mac[BLOB_DB_META_MAC_LEN]; /* 20..35  CMAC(K_meta,
+				   *          seal[0, 20) || image)             */
+#endif
+	uint32_t seal_crc32;      /* CRC32-IEEE over every byte before it      */
 };
+#if defined(CONFIG_BLOB_DB_PROTECTED)
+BUILD_ASSERT(sizeof(struct blob_db_scratch_seal) == 40,
+	     "blob_db_scratch_seal layout drift");
+#else
 BUILD_ASSERT(sizeof(struct blob_db_scratch_seal) == 16,
 	     "blob_db_scratch_seal layout drift");
+#endif
 
 #define BLOB_DB_SCRATCH_MAGIC     "BDSL"
 
